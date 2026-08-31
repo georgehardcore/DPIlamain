@@ -31,7 +31,9 @@
 - Release-сборка фиксирует порядок и mtime tar members; две последовательные
   сборки дают побайтово одинаковые IPK, recovery-kit и checksum manifest.
 - Публичные README и recovery-kit используют оригинальную нейтральную обложку;
-  черновой fan-art и reference-изображения исключены из Git и release assets.
+  README также содержит отдельную неофициальную fan-art пасхалку с Бендером,
+  которая не включается в IPK или recovery-kit. Остальные черновики и reference-
+  изображения исключены из Git и release assets.
 
 ### Verified
 

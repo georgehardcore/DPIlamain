@@ -16,6 +16,10 @@
 
 ![DPIlamain — NFQUEUE watchdog](assets/dpilamain-cover-final.png)
 
+<p align="center">
+  <a href="COMMUNITY.md"><img src="assets/bender-hold-my-beer.png" alt="Подержите моё пиво" width="900"></a>
+</p>
+
 [🍺 **Подержите моё пиво**](COMMUNITY.md) — здесь действительно не просят
 денег; лучший вклад — помочь следующему человеку не потерять сотни часов.
 
