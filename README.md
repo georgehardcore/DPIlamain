@@ -5,12 +5,14 @@
 > Keenetic и Netcraze с Entware. Подходит для отдельного Wi‑Fi телевизора,
 > Google TV, Android TV и гостевого сегмента с anti-DPI обходом.
 
-[![Version](https://img.shields.io/badge/version-1.0.0--4-blue?style=flat-square)](CHANGELOG.md)
+[![CI](https://github.com/georgehardcore/DPIlamain/actions/workflows/ci.yml/badge.svg)](https://github.com/georgehardcore/DPIlamain/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/georgehardcore/DPIlamain?style=flat-square)](https://github.com/georgehardcore/DPIlamain/releases/latest)
 [![Platform](https://img.shields.io/badge/Keenetic%20%7C%20Netcraze-Entware-7c3aed?style=flat-square)](#совместимость)
 [![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
 [Установка](docs/INSTALL.md) · [Диагностика](docs/TROUBLESHOOTING.md) ·
-[Восстановление](docs/RECOVERY.md) · [Безопасность](SECURITY.md)
+[Восстановление](docs/RECOVERY.md) · [Безопасность](SECURITY.md) ·
+[Последний релиз](https://github.com/georgehardcore/DPIlamain/releases/latest)
 
 ![DPIlamain — NFQUEUE watchdog](assets/dpilamain-cover-final.png)
 

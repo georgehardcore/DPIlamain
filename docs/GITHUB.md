@@ -81,7 +81,8 @@ feeds глобально, а maintainer scripts запускаются от root
 - [ ] Убедиться, что в git нет `snapshots/`, router backup, ключей и endpoints.
 - [ ] Установить release asset на тестовый Keenetic/Netcraze.
 - [ ] Проверить start после плановой перезагрузки.
-- [ ] Создать private security advisories в настройках репозитория.
+- [ ] Включить Private vulnerability reporting и проверить приватную форму:
+      https://github.com/georgehardcore/DPIlamain/security/advisories/new
 
 ## Поисковые формулировки, уже покрытые README/FAQ
 

@@ -3,14 +3,14 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/).
 Версия пакета использует схему `MAJOR.MINOR.PATCH-RELEASE`.
 
-## Unreleased
+## [Unreleased]
 
 ### Planned
 
 - Проверка на дополнительных моделях Keenetic и Netcraze.
 - Опциональная публикация пакета в отдельном Entware feed после полевых тестов.
 
-## 1.0.0-4 — 2026-08-31
+## [1.0.0-4] — 2026-08-31
 
 ### Fixed
 
@@ -159,3 +159,6 @@
   является подписью и защищает от подмены лишь при отдельно доверенном hash.
 - Snapshot ограничен конфигом/списками nfqws2 и watchdog, но сами доменные/IP-
   списки и custom-параметры считаются чувствительными и не предназначены для Issue.
+
+[Unreleased]: https://github.com/georgehardcore/DPIlamain/compare/v1.0.0-4...HEAD
+[1.0.0-4]: https://github.com/georgehardcore/DPIlamain/releases/tag/v1.0.0-4

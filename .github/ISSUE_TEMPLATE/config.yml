@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Вопрос по установке или настройке
+    url: https://github.com/georgehardcore/DPIlamain/discussions
+    about: Вопросы, которые не являются ошибкой DPIlamain
+  - name: Сообщить об уязвимости приватно
+    url: https://github.com/georgehardcore/DPIlamain/security/advisories/new
+    about: Не публикуйте детали безопасности в Issue
