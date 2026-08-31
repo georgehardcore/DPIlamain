@@ -1,0 +1,8 @@
+Package: nfqws2-watchdog
+Version: @VERSION@
+Architecture: all
+Maintainer: DPIlamain community
+Depends: nfqws2-keenetic, busybox, iptables, ca-certificates, wget-ssl, flock
+Section: net
+Priority: optional
+Description: DPIlamain structural watchdog, diagnostics and recovery for nfqws2-keenetic.

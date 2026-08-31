@@ -1,0 +1,1280 @@
+#!/bin/sh
+
+# Conservative watchdog for nfqws2-keenetic.
+# It never changes Keenetic policies, Wi-Fi settings, DNS, VPN profiles, or the
+# firmware configuration. The only network operation is a targeted Entware
+# refresh of nfqws2-keenetic after repeated structural failures.
+
+set -u
+umask 077
+
+PREFIX=${WATCHDOG_PREFIX:-/opt}
+PATH="$PREFIX/sbin:$PREFIX/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+
+CONFIG_FILE=${NFQWS2_WATCHDOG_CONFIG:-$PREFIX/etc/nfqws2-watchdog.conf}
+
+# Parse only whitelisted unsigned values. The configuration file is data, not
+# shell code: restoring a snapshot must never create a new root command source.
+read_config_uint() {
+    CONFIG_KEY=$1
+    CONFIG_DEFAULT=$2
+    CONFIG_VALUE=
+    if [ -r "$CONFIG_FILE" ]; then
+        CONFIG_VALUE=$(awk -F= -v wanted="$CONFIG_KEY" '
+            {
+                key=$1
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+                if (key != wanted) next
+                value=substr($0, index($0, "=") + 1)
+                gsub(/[[:space:]\r]/, "", value)
+                if (value ~ /^[0-9]+$/) { print value; exit }
+            }
+        ' "$CONFIG_FILE" 2>/dev/null)
+    fi
+    case "$CONFIG_VALUE" in
+        ''|*[!0-9]*) CONFIG_VALUE=$CONFIG_DEFAULT ;;
+    esac
+    printf '%s\n' "$CONFIG_VALUE"
+}
+
+WATCH_INTERVAL=${WATCH_INTERVAL:-$(read_config_uint WATCH_INTERVAL 300)}
+FAILURE_THRESHOLD=${FAILURE_THRESHOLD:-$(read_config_uint FAILURE_THRESHOLD 3)}
+RESTART_WAIT=${RESTART_WAIT:-$(read_config_uint RESTART_WAIT 5)}
+RESTART_COOLDOWN=${RESTART_COOLDOWN:-$(read_config_uint RESTART_COOLDOWN 900)}
+AUTO_UPGRADE=${AUTO_UPGRADE:-$(read_config_uint AUTO_UPGRADE 0)}
+UPDATE_COOLDOWN=${UPDATE_COOLDOWN:-$(read_config_uint UPDATE_COOLDOWN 86400)}
+MIN_FREE_KIB=${MIN_FREE_KIB:-$(read_config_uint MIN_FREE_KIB 8192)}
+MAX_LOG_BYTES=${MAX_LOG_BYTES:-$(read_config_uint MAX_LOG_BYTES 131072)}
+MIN_PLAUSIBLE_EPOCH=1600000000
+MAX_BACKUP_CONFIG_BYTES=1048576
+MAX_BACKUP_LIST_BYTES=4194304
+MAX_BACKUP_TOTAL_BYTES=25165824
+
+NFQWS_SERVICE=${NFQWS_SERVICE:-$PREFIX/etc/init.d/S51nfqws2}
+NFQWS_BIN=${NFQWS_BIN:-$PREFIX/usr/bin/nfqws2}
+NFQWS_PID_FILE=${NFQWS_PID_FILE:-$PREFIX/var/run/nfqws2.pid}
+NFQWS_CONFIG_DIR=${NFQWS_CONFIG_DIR:-$PREFIX/etc/nfqws2}
+NFQWS_CONFIG=${NFQWS_CONFIG:-$NFQWS_CONFIG_DIR/nfqws2.conf}
+STATE_DIR=${STATE_DIR:-$PREFIX/var/lib/nfqws2-watchdog}
+BACKUP_ROOT=${BACKUP_ROOT:-$PREFIX/var/backups/nfqws2-watchdog}
+LOG_DIR=${LOG_DIR:-$PREFIX/var/log}
+LOG_FILE=${LOG_FILE:-$LOG_DIR/nfqws2-watchdog.log}
+LOCK_FILE=${LOCK_FILE:-$PREFIX/var/run/nfqws2-watchdog-action.flock}
+DAEMON_LOCK_FILE=${DAEMON_LOCK_FILE:-$PREFIX/var/run/nfqws2-watchdog-daemon.flock}
+DAEMON_OWNER_FILE=${DAEMON_OWNER_FILE:-$PREFIX/var/run/nfqws2-watchdog-daemon.owner}
+
+OPKG_BIN=${OPKG_BIN:-$PREFIX/bin/opkg}
+PIDOF_BIN=${PIDOF_BIN:-$PREFIX/bin/pidof}
+IPTABLES_SAVE_BIN=${IPTABLES_SAVE_BIN:-$PREFIX/sbin/iptables-save}
+IPTABLES_BIN=${IPTABLES_BIN:-$PREFIX/sbin/iptables}
+FLOCK_BIN=${FLOCK_BIN:-$PREFIX/bin/flock}
+
+FAILURE_FILE=$STATE_DIR/consecutive_failures
+LAST_RESTART_FILE=$STATE_DIR/last_restart_epoch
+LAST_UPDATE_FILE=$STATE_DIR/last_update_epoch
+FOREGROUND=0
+HEALTH_REASON=unknown
+CREATED_BACKUP=
+ACTION_LOCK_HELD=0
+DAEMON_LOCK_HELD=0
+SLEEP_PID=
+ACTIVE_CHILD_PID=
+BACKUP_STAGE=
+BACKUP_STAGE_OWNED=0
+STOP_REQUESTED=0
+REQUESTED_EXIT_CODE=0
+
+is_uint() {
+    case ${1:-} in
+        ''|*[!0-9]*) return 1 ;;
+        0) return 0 ;;
+        0*) return 1 ;;
+        *) [ "${#1}" -le 18 ] ;;
+    esac
+}
+
+normalize_mode_value() {
+    case ${1:-} in
+        [0-7]) METADATA_NORMALIZED_MODE=00$1 ;;
+        [0-7][0-7]) METADATA_NORMALIZED_MODE=0$1 ;;
+        [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) METADATA_NORMALIZED_MODE=$1 ;;
+        *) return 1 ;;
+    esac
+}
+
+read_file_metadata() {
+    RFM_PATH=$1
+    FILE_MODE=
+    FILE_UID=
+    FILE_GID=
+    RFM_VALUE=$(stat -c '%a %u %g' "$RFM_PATH" 2>/dev/null) || RFM_VALUE=
+    set -- $RFM_VALUE
+    if [ "$#" -eq 3 ] && normalize_mode_value "$1" \
+        && is_uint "$2" && is_uint "$3"; then
+        FILE_MODE=$METADATA_NORMALIZED_MODE; FILE_UID=$2; FILE_GID=$3
+        return 0
+    fi
+    RFM_VALUE=$(stat -t "$RFM_PATH" 2>/dev/null) || RFM_VALUE=
+    RFM_FIELDS=
+    case "$RFM_VALUE" in
+        "$RFM_PATH "*)
+            RFM_TAIL=${RFM_VALUE#"$RFM_PATH "}
+            set -- $RFM_TAIL
+            [ "$#" -eq 14 ] && RFM_FIELDS="$3 $4 $5"
+            ;;
+    esac
+    set -- $RFM_FIELDS
+    if [ "$#" -eq 3 ]; then
+        case "$1" in ''|*[!0-9A-Fa-f]*) RFM_RAW_MODE= ;; *) RFM_RAW_MODE=$1 ;; esac
+        if [ -n "$RFM_RAW_MODE" ] && [ "${#RFM_RAW_MODE}" -le 8 ] \
+            && is_uint "$2" && is_uint "$3"; then
+            RFM_MODE_BITS=$((0x$RFM_RAW_MODE & 4095))
+            RFM_MODE_OCTAL=$(printf '%o' "$RFM_MODE_BITS" 2>/dev/null) || RFM_MODE_OCTAL=
+            if normalize_mode_value "$RFM_MODE_OCTAL"; then
+                FILE_MODE=$METADATA_NORMALIZED_MODE; FILE_UID=$2; FILE_GID=$3
+                return 0
+            fi
+        fi
+    fi
+    RFM_VALUE=$(LC_ALL=C ls -ldn "$RFM_PATH" 2>/dev/null) || return 1
+    RFM_FIELDS=$(printf '%s\n' "$RFM_VALUE" | awk '
+        NR == 1 && NF >= 4 { print $1, $3, $4; found=1; exit }
+        END { if (!found) exit 1 }
+    ' 2>/dev/null) || return 1
+    set -- $RFM_FIELDS
+    [ "$#" -eq 3 ] && is_uint "$2" && is_uint "$3" || return 1
+    RFM_MODE=$(printf '%s\n' "$1" | awk '
+        {
+            p=$0
+            if (length(p)==11) { m=substr(p,11,1); if (m!="+" && m!="." && m!="@") exit 1; p=substr(p,1,10) }
+            if (length(p)!=10 || substr(p,1,1)!~/^[-d]$/ \
+                || substr(p,2,1)!~/^[-r]$/ || substr(p,3,1)!~/^[-w]$/ \
+                || substr(p,4,1)!~/^[-xSs]$/ || substr(p,5,1)!~/^[-r]$/ \
+                || substr(p,6,1)!~/^[-w]$/ || substr(p,7,1)!~/^[-xSs]$/ \
+                || substr(p,8,1)!~/^[-r]$/ || substr(p,9,1)!~/^[-w]$/ \
+                || substr(p,10,1)!~/^[-xTt]$/) exit 1
+            u=(substr(p,2,1)=="r"?4:0)+(substr(p,3,1)=="w"?2:0)+(substr(p,4,1)~/^[xs]$/?1:0)
+            g=(substr(p,5,1)=="r"?4:0)+(substr(p,6,1)=="w"?2:0)+(substr(p,7,1)~/^[xs]$/?1:0)
+            o=(substr(p,8,1)=="r"?4:0)+(substr(p,9,1)=="w"?2:0)+(substr(p,10,1)~/^[xt]$/?1:0)
+            s=(substr(p,4,1)~/^[Ss]$/?4:0)+(substr(p,7,1)~/^[Ss]$/?2:0)+(substr(p,10,1)~/^[Tt]$/?1:0)
+            if (s) printf "%d%d%d%d\n",s,u,g,o; else printf "%d%d%d\n",u,g,o
+        }
+    ' 2>/dev/null) || return 1
+    normalize_mode_value "$RFM_MODE" || return 1
+    FILE_MODE=$METADATA_NORMALIZED_MODE; FILE_UID=$2; FILE_GID=$3
+}
+
+use_uint_or_default() {
+    VALUE=$1
+    DEFAULT_VALUE=$2
+    if ! is_uint "$VALUE"; then
+        VALUE=$DEFAULT_VALUE
+    fi
+}
+
+validate_settings() {
+    use_uint_or_default "$WATCH_INTERVAL" 300; WATCH_INTERVAL=$VALUE
+    use_uint_or_default "$FAILURE_THRESHOLD" 3; FAILURE_THRESHOLD=$VALUE
+    use_uint_or_default "$RESTART_WAIT" 5; RESTART_WAIT=$VALUE
+    use_uint_or_default "$RESTART_COOLDOWN" 900; RESTART_COOLDOWN=$VALUE
+    use_uint_or_default "$UPDATE_COOLDOWN" 86400; UPDATE_COOLDOWN=$VALUE
+    use_uint_or_default "$MIN_FREE_KIB" 8192; MIN_FREE_KIB=$VALUE
+    use_uint_or_default "$MAX_LOG_BYTES" 131072; MAX_LOG_BYTES=$VALUE
+
+    [ "$WATCH_INTERVAL" -gt 0 ] || WATCH_INTERVAL=300
+    [ "$FAILURE_THRESHOLD" -gt 0 ] || FAILURE_THRESHOLD=3
+    case "$AUTO_UPGRADE" in
+        1|yes|YES|true|TRUE) AUTO_UPGRADE=1 ;;
+        *) AUTO_UPGRADE=0 ;;
+    esac
+}
+
+ensure_dirs() {
+    for SECURE_DIR in "$STATE_DIR" "$BACKUP_ROOT"; do
+        [ ! -L "$SECURE_DIR" ] || return 1
+        mkdir -p "$SECURE_DIR" || return 1
+        [ -d "$SECURE_DIR" ] || return 1
+        read_file_metadata "$SECURE_DIR" || return 1
+        if [ "$FILE_MODE" != 700 ]; then
+            chmod 700 "$SECURE_DIR" 2>/dev/null || return 1
+        fi
+        if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+            if [ "$FILE_UID:$FILE_GID" != 0:0 ]; then
+                chown 0:0 "$SECURE_DIR" 2>/dev/null || return 1
+            fi
+        elif [ "$PREFIX" = /opt ]; then
+            return 1
+        fi
+    done
+    [ ! -L "$LOG_DIR" ] || return 1
+    mkdir -p "$LOG_DIR" || return 1
+    [ -d "$LOG_DIR" ] || return 1
+    mkdir -p "$(dirname "$LOCK_FILE")" || return 1
+    return 0
+}
+
+rotate_log() {
+    [ -f "$LOG_FILE" ] || return 0
+    LOG_SIZE=$(wc -c < "$LOG_FILE" 2>/dev/null) || LOG_SIZE=0
+    is_uint "$LOG_SIZE" || LOG_SIZE=0
+    if [ "$LOG_SIZE" -ge "$MAX_LOG_BYTES" ]; then
+        mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || return 1
+    fi
+    return 0
+}
+
+log_event() {
+    ensure_dirs || return 1
+    [ ! -L "$LOG_FILE" ] || return 1
+    [ ! -e "$LOG_FILE" ] || [ -f "$LOG_FILE" ] || return 1
+    rotate_log || true
+    LOG_TIME=$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null) || LOG_TIME=unknown-time
+    printf '%s %s\n' "$LOG_TIME" "$*" >> "$LOG_FILE"
+    if ! read_file_metadata "$LOG_FILE" || [ "$FILE_MODE" != 600 ]; then
+        chmod 600 "$LOG_FILE" 2>/dev/null || return 1
+    fi
+    if [ "$FOREGROUND" -eq 1 ]; then
+        printf '%s\n' "$*"
+    fi
+}
+
+read_uint_file() {
+    READ_FILE=$1
+    READ_DEFAULT=$2
+    READ_VALUE=
+    if [ -r "$READ_FILE" ]; then
+        IFS= read -r READ_VALUE < "$READ_FILE" || true
+    fi
+    if ! is_uint "$READ_VALUE"; then
+        READ_VALUE=$READ_DEFAULT
+    fi
+    printf '%s\n' "$READ_VALUE"
+}
+
+write_uint_file() {
+    WRITE_FILE=$1
+    WRITE_VALUE=$2
+    is_uint "$WRITE_VALUE" || return 1
+    WRITE_DIR=$(dirname "$WRITE_FILE")
+    [ -d "$WRITE_DIR" ] && [ ! -L "$WRITE_DIR" ] || return 1
+    if [ -e "$WRITE_FILE" ] || [ -L "$WRITE_FILE" ]; then
+        [ -f "$WRITE_FILE" ] && [ ! -L "$WRITE_FILE" ] || return 1
+    fi
+    WRITE_TMP=$(mktemp "$WRITE_FILE.tmp.XXXXXX" 2>/dev/null) || return 1
+    printf '%s\n' "$WRITE_VALUE" > "$WRITE_TMP" || {
+        rm -f "$WRITE_TMP" 2>/dev/null || true
+        return 1
+    }
+    chmod 600 "$WRITE_TMP" 2>/dev/null || true
+    mv -f "$WRITE_TMP" "$WRITE_FILE" || {
+        rm -f "$WRITE_TMP" 2>/dev/null || true
+        return 1
+    }
+}
+
+uint_file_is_valid() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || return 1
+    awk 'NR == 1 && $0 ~ /^(0|[1-9][0-9]*)$/ && length($0) <= 18 { ok=1; next } { ok=0; extra=1 }
+        END { exit(ok && !extra && NR == 1 ? 0 : 1) }' "$1" >/dev/null 2>&1
+}
+
+now_epoch() {
+    NOW_VALUE=$(date '+%s' 2>/dev/null) || NOW_VALUE=0
+    is_uint "$NOW_VALUE" || NOW_VALUE=0
+    [ "$NOW_VALUE" -ge "$MIN_PLAUSIBLE_EPOCH" ] || NOW_VALUE=0
+    printf '%s\n' "$NOW_VALUE"
+}
+
+normalized_due_timestamp() {
+    DUE_FILE=$1
+    DUE_CURRENT=$2
+    DUE_LABEL=$3
+    if [ -e "$DUE_FILE" ] && ! uint_file_is_valid "$DUE_FILE"; then
+        write_uint_file "$DUE_FILE" "$DUE_CURRENT" || return 1
+        log_event "state=rebased field=$DUE_LABEL reason=invalid-timestamp"
+        DUE_TIMESTAMP=$DUE_CURRENT
+        return 0
+    fi
+    DUE_TIMESTAMP=$(read_uint_file "$DUE_FILE" 0)
+    if [ "$DUE_TIMESTAMP" -gt "$DUE_CURRENT" ]; then
+        write_uint_file "$DUE_FILE" "$DUE_CURRENT" || return 1
+        log_event "state=rebased field=$DUE_LABEL reason=future-timestamp"
+        DUE_TIMESTAMP=$DUE_CURRENT
+    fi
+    return 0
+}
+
+# Never leak watchdog lock descriptors into nfqws2, opkg maintainer scripts, or
+# any other child that may daemonize and outlive this shell.
+run_unlocked() {
+    (
+        exec 8>&- 9>&-
+        exec "$@"
+    )
+}
+
+run_unlocked_tracked() {
+    (
+        exec 8>&- 9>&-
+        exec "$@"
+    ) &
+    ACTIVE_CHILD_PID=$!
+    while :; do
+        wait "$ACTIVE_CHILD_PID" 2>/dev/null \
+            && TRACKED_RESULT=0 || TRACKED_RESULT=$?
+        if [ "$TRACKED_RESULT" -ge 128 ] \
+            && kill -0 "$ACTIVE_CHILD_PID" 2>/dev/null; then
+            continue
+        fi
+        break
+    done
+    ACTIVE_CHILD_PID=
+    return "$TRACKED_RESULT"
+}
+
+proc_start_token() {
+    PST_PID=${1:-}
+    is_uint "$PST_PID" || return 1
+    [ -r "/proc/$PST_PID/stat" ] || return 1
+    IFS= read -r PST_LINE < "/proc/$PST_PID/stat" || return 1
+    PST_TAIL=${PST_LINE##*) }
+    [ "$PST_TAIL" != "$PST_LINE" ] || return 1
+    set -- $PST_TAIL
+    [ "$#" -ge 20 ] || return 1
+    is_uint "${20}" || return 1
+    printf '%s\n' "${20}"
+}
+
+acquire_action_lock() {
+    [ -x "$FLOCK_BIN" ] || return 1
+    ensure_dirs || return 1
+    LOCK_FILE_EXISTED=0
+    [ -e "$LOCK_FILE" ] && LOCK_FILE_EXISTED=1
+    [ ! -L "$LOCK_FILE" ] || return 1
+    exec 9>>"$LOCK_FILE" || return 1
+    "$FLOCK_BIN" -n 9 >/dev/null 2>&1 || {
+        exec 9>&-
+        return 1
+    }
+    if [ "$LOCK_FILE_EXISTED" -eq 0 ] \
+        || ! read_file_metadata "$LOCK_FILE" || [ "$FILE_MODE" != 600 ]; then
+        chmod 600 "$LOCK_FILE" 2>/dev/null || {
+            "$FLOCK_BIN" -u 9 >/dev/null 2>&1 || true
+            exec 9>&-
+            return 1
+        }
+    fi
+    ACTION_LOCK_HELD=1
+}
+
+release_action_lock() {
+    [ "$ACTION_LOCK_HELD" -eq 1 ] || return 0
+    "$FLOCK_BIN" -u 9 >/dev/null 2>&1 && UNLOCK_RESULT=0 || UNLOCK_RESULT=$?
+    exec 9>&-
+    ACTION_LOCK_HELD=0
+    return "$UNLOCK_RESULT"
+}
+
+acquire_daemon_lock() {
+    [ -x "$FLOCK_BIN" ] || return 1
+    ensure_dirs || return 1
+    [ ! -L "$DAEMON_LOCK_FILE" ] || return 1
+    exec 8>>"$DAEMON_LOCK_FILE" || return 1
+    "$FLOCK_BIN" -n 8 >/dev/null 2>&1 || {
+        exec 8>&-
+        return 1
+    }
+    chmod 600 "$DAEMON_LOCK_FILE" 2>/dev/null || true
+    DAEMON_START=$(proc_start_token "$$") || {
+        "$FLOCK_BIN" -u 8 >/dev/null 2>&1 || true
+        exec 8>&-
+        return 1
+    }
+    DAEMON_OWNER_TEMP=$DAEMON_OWNER_FILE.tmp.$$
+    printf '%s %s\n' "$$" "$DAEMON_START" > "$DAEMON_OWNER_TEMP" || {
+        rm -f "$DAEMON_OWNER_TEMP" 2>/dev/null || true
+        "$FLOCK_BIN" -u 8 >/dev/null 2>&1 || true
+        exec 8>&-
+        return 1
+    }
+    chmod 600 "$DAEMON_OWNER_TEMP" 2>/dev/null || true
+    mv -f "$DAEMON_OWNER_TEMP" "$DAEMON_OWNER_FILE" || {
+        rm -f "$DAEMON_OWNER_TEMP" 2>/dev/null || true
+        "$FLOCK_BIN" -u 8 >/dev/null 2>&1 || true
+        exec 8>&-
+        return 1
+    }
+    DAEMON_LOCK_HELD=1
+}
+
+release_daemon_lock() {
+    [ "$DAEMON_LOCK_HELD" -eq 1 ] || return 0
+    OWNER_PID= OWNER_START=
+    [ ! -r "$DAEMON_OWNER_FILE" ] \
+        || IFS=' ' read -r OWNER_PID OWNER_START < "$DAEMON_OWNER_FILE" || true
+    SELF_START=$(proc_start_token "$$") || SELF_START=
+    if [ "$OWNER_PID" = "$$" ] && [ "$OWNER_START" = "$SELF_START" ]; then
+        rm -f "$DAEMON_OWNER_FILE" 2>/dev/null || true
+    fi
+    "$FLOCK_BIN" -u 8 >/dev/null 2>&1 && UNLOCK_RESULT=0 || UNLOCK_RESULT=$?
+    exec 8>&-
+    DAEMON_LOCK_HELD=0
+    return "$UNLOCK_RESULT"
+}
+
+release_all_locks() {
+    remove_backup_stage
+    release_action_lock || true
+    release_daemon_lock || true
+}
+
+request_stop() {
+    STOP_REQUESTED=1
+    REQUESTED_EXIT_CODE=$1
+    if is_uint "$SLEEP_PID"; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+}
+
+read_queue_num() {
+    QUEUE_VALUE=
+    if [ -r "$NFQWS_CONFIG" ]; then
+        QUEUE_VALUE=$(awk -F= '
+            /^[[:space:]]*NFQUEUE_NUM[[:space:]]*=/ {
+                value=$2
+                gsub(/[[:space:]"'\''\r]/, "", value)
+                if (value ~ /^[0-9]+$/) { print value; exit }
+            }
+        ' "$NFQWS_CONFIG" 2>/dev/null)
+    fi
+    is_uint "$QUEUE_VALUE" || QUEUE_VALUE=300
+    printf '%s\n' "$QUEUE_VALUE"
+}
+
+process_is_healthy() {
+    [ -x "$PIDOF_BIN" ] || return 1
+    PROCESS_PIDS=$($PIDOF_BIN nfqws2 2>/dev/null) || return 1
+    # Intentional word splitting: pidof returns a whitespace-separated PID list.
+    set -- $PROCESS_PIDS
+    [ "$#" -eq 1 ] || return 1
+    is_uint "$1" || return 1
+    pid_has_nfqws_identity "$1" || return 1
+    [ "${NFQWS_RUNNING_PID:-}" = "$1" ]
+}
+
+find_single_live_nfqws() {
+    SINGLE_NFQWS_PID=
+    [ -x "$PIDOF_BIN" ] || return 1
+    SINGLE_RAW=$($PIDOF_BIN nfqws2 2>/dev/null) || return 1
+    set -- $SINGLE_RAW
+    [ "$#" -eq 1 ] || return 1
+    is_uint "$1" && pid_has_nfqws_identity "$1" || return 1
+    SINGLE_NFQWS_PID=$1
+}
+
+discover_live_nfqws() {
+    DISCOVER_NFQWS_COUNT=0
+    DISCOVER_NFQWS_PID=
+    [ -x "$PIDOF_BIN" ] || return 1
+    DISCOVER_RAW=$($PIDOF_BIN nfqws2 2>/dev/null) && DISCOVER_RC=0 || DISCOVER_RC=$?
+    case "$DISCOVER_RC:$DISCOVER_RAW" in
+        0:?*) ;;
+        1:) return 0 ;;
+        *) return 1 ;;
+    esac
+    # Intentional word splitting: pidof returns whitespace-separated PIDs.
+    set -- $DISCOVER_RAW
+    for DISCOVER_ONE in "$@"; do
+        is_uint "$DISCOVER_ONE" || return 1
+        pid_has_nfqws_identity "$DISCOVER_ONE" || return 1
+        DISCOVER_NFQWS_COUNT=$((DISCOVER_NFQWS_COUNT + 1))
+        DISCOVER_NFQWS_PID=$DISCOVER_ONE
+    done
+    return 0
+}
+
+pid_has_nfqws_identity() {
+    IDENTITY_PID=${1:-}
+    is_uint "$IDENTITY_PID" || return 1
+    kill -0 "$IDENTITY_PID" 2>/dev/null || return 1
+    [ -r "/proc/$IDENTITY_PID/cmdline" ] || return 1
+    tr '\000' '\n' < "/proc/$IDENTITY_PID/cmdline" 2>/dev/null \
+        | awk -v binary="$NFQWS_BIN" -v allow_script="${NFQWS_ALLOW_SCRIPT_IDENTITY:-0}" '
+            NR == 1 { first=$0 }
+            NR == 2 { second=$0 }
+            END { exit(first == binary || (allow_script == 1 && second == binary) ? 0 : 1) }
+        '
+}
+
+nfqws_is_running() {
+    NFQWS_RUNNING_PID=
+    [ -f "$NFQWS_PID_FILE" ] && [ ! -L "$NFQWS_PID_FILE" ] \
+        && [ -r "$NFQWS_PID_FILE" ] || return 1
+    IFS= read -r NFQWS_RUNNING_PID < "$NFQWS_PID_FILE" || [ -n "$NFQWS_RUNNING_PID" ]
+    pid_has_nfqws_identity "$NFQWS_RUNNING_PID"
+}
+
+wait_pid_stopped() {
+    STOPPED_PID=$1
+    STOPPED_WAIT=0
+    while pid_has_nfqws_identity "$STOPPED_PID"; do
+        [ "$STOPPED_WAIT" -lt 15 ] || return 1
+        sleep 1
+        STOPPED_WAIT=$((STOPPED_WAIT + 1))
+    done
+    return 0
+}
+
+wait_nfqws_started() {
+    STARTED_WAIT=0
+    while ! nfqws_is_running; do
+        [ "$STARTED_WAIT" -lt 15 ] || return 1
+        sleep 1
+        STARTED_WAIT=$((STARTED_WAIT + 1))
+    done
+    return 0
+}
+
+queue_rule_present() {
+    EXPECTED_QUEUE=$1
+    awk -v queue="$EXPECTED_QUEUE" '
+        {
+            nfqueue = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "-j" && $(i + 1) == "NFQUEUE") nfqueue = 1
+                if (nfqueue && $i == "--queue-num" && $(i + 1) == queue) found = 1
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
+rules_are_healthy() {
+    QUEUE_NUM=$(read_queue_num)
+    if [ -x "$IPTABLES_SAVE_BIN" ]; then
+        RULE_OUTPUT=$("$IPTABLES_SAVE_BIN" 2>/dev/null) || return 1
+        printf '%s\n' "$RULE_OUTPUT" \
+            | queue_rule_present "$QUEUE_NUM" >/dev/null 2>&1
+        return $?
+    fi
+
+    [ -x "$IPTABLES_BIN" ] || return 1
+    for RULE_TABLE in mangle raw filter; do
+        RULE_OUTPUT=$("$IPTABLES_BIN" -t "$RULE_TABLE" -S 2>/dev/null) || continue
+        if printf '%s\n' "$RULE_OUTPUT" \
+            | queue_rule_present "$QUEUE_NUM" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+health_check() {
+    HEALTH_REASON=ok
+    if [ ! -x "$NFQWS_SERVICE" ]; then
+        HEALTH_REASON=service-missing
+        return 1
+    fi
+    # Upstream S51 status prints a message but always exits zero. Verify the
+    # pidfile, a live PID, and an exact argv token instead.
+    if ! nfqws_is_running; then
+        HEALTH_REASON=service-stopped
+        return 1
+    fi
+    if ! process_is_healthy; then
+        HEALTH_REASON=process-count
+        return 1
+    fi
+    if ! rules_are_healthy; then
+        HEALTH_REASON=nfqueue-rules
+        return 1
+    fi
+    return 0
+}
+
+restart_due() {
+    KNOWN_FAILURES=$1
+    is_uint "$KNOWN_FAILURES" || return 1
+    CURRENT_EPOCH=$(now_epoch)
+    [ "$CURRENT_EPOCH" -gt 0 ] || return 1
+    normalized_due_timestamp "$LAST_RESTART_FILE" "$CURRENT_EPOCH" last-restart \
+        || return 1
+    LAST_RESTART=$DUE_TIMESTAMP
+    [ "$LAST_RESTART" -ne 0 ] || return 0
+    RESTART_AGE=$((CURRENT_EPOCH - LAST_RESTART))
+    [ "$RESTART_AGE" -ge "$RESTART_COOLDOWN" ]
+}
+
+restart_inputs_are_ready() {
+    [ -x "$NFQWS_SERVICE" ] || return 1
+    [ -f "$NFQWS_SERVICE" ] && [ ! -L "$NFQWS_SERVICE" ] || return 1
+    sh -n "$NFQWS_SERVICE" >/dev/null 2>&1 || return 1
+    [ -x "$NFQWS_BIN" ] || return 1
+    [ -f "$NFQWS_CONFIG" ] && [ ! -L "$NFQWS_CONFIG" ] \
+        && [ -r "$NFQWS_CONFIG" ] || return 1
+    sh -n "$NFQWS_CONFIG" >/dev/null 2>&1 || return 1
+    RESTART_PID_DIR=$(dirname "$NFQWS_PID_FILE")
+    [ ! -L "$RESTART_PID_DIR" ] || return 1
+    mkdir -p "$RESTART_PID_DIR" || return 1
+    [ -d "$RESTART_PID_DIR" ] || return 1
+    [ ! -L "$NFQWS_PID_FILE" ] || return 1
+    RESTART_PROBE=$RESTART_PID_DIR/.nfqws2-watchdog-probe.$$
+    [ ! -e "$RESTART_PROBE" ] && [ ! -L "$RESTART_PROBE" ] || return 1
+    : > "$RESTART_PROBE" || return 1
+    rm -f "$RESTART_PROBE" 2>/dev/null || return 1
+    return 0
+}
+
+remove_confirmed_stale_pidfile() {
+    # This repair is intentionally limited to the unambiguous crash case: the
+    # process discovery already proved that no nfqws2 process exists. Re-read
+    # both the process set and the exact regular pidfile before unlinking it so
+    # S51 can never consume a stale PID that has been reused by another process.
+    [ "$DISCOVER_NFQWS_COUNT" -eq 0 ] || return 1
+    [ -f "$NFQWS_PID_FILE" ] && [ ! -L "$NFQWS_PID_FILE" ] \
+        && [ -r "$NFQWS_PID_FILE" ] || return 1
+    STALE_PIDFILE_VALUE=
+    IFS= read -r STALE_PIDFILE_VALUE < "$NFQWS_PID_FILE" \
+        || [ -n "$STALE_PIDFILE_VALUE" ] || return 1
+    if is_uint "$STALE_PIDFILE_VALUE" \
+        && pid_has_nfqws_identity "$STALE_PIDFILE_VALUE"; then
+        return 1
+    fi
+
+    discover_live_nfqws || return 1
+    [ "$DISCOVER_NFQWS_COUNT" -eq 0 ] || return 1
+    [ -f "$NFQWS_PID_FILE" ] && [ ! -L "$NFQWS_PID_FILE" ] \
+        && [ -r "$NFQWS_PID_FILE" ] || return 1
+    STALE_PIDFILE_RECHECK=
+    IFS= read -r STALE_PIDFILE_RECHECK < "$NFQWS_PID_FILE" \
+        || [ -n "$STALE_PIDFILE_RECHECK" ] || return 1
+    [ "$STALE_PIDFILE_RECHECK" = "$STALE_PIDFILE_VALUE" ] || return 1
+    if is_uint "$STALE_PIDFILE_RECHECK" \
+        && pid_has_nfqws_identity "$STALE_PIDFILE_RECHECK"; then
+        return 1
+    fi
+    rm -f "$NFQWS_PID_FILE" || return 1
+    [ ! -e "$NFQWS_PID_FILE" ] && [ ! -L "$NFQWS_PID_FILE" ] || return 1
+    discover_live_nfqws || return 1
+    [ "$DISCOVER_NFQWS_COUNT" -eq 0 ]
+}
+
+restart_nfqws2() {
+    restart_inputs_are_ready || {
+        log_event 'action=restart result=failed reason=start-inputs'
+        return 1
+    }
+    discover_live_nfqws || {
+        log_event 'action=restart result=failed reason=untrusted-process'
+        return 1
+    }
+    [ "$DISCOVER_NFQWS_COUNT" -le 1 ] || {
+        log_event 'action=restart result=failed reason=ambiguous-processes'
+        return 1
+    }
+
+    RESTART_OLD_PID=
+    RESTART_OLD_START=
+    RESTART_PIDFILE_VALID=0
+    RESTART_PIDFILE_VALUE=
+    RESTART_PIDFILE_PRESENT=0
+    if [ -e "$NFQWS_PID_FILE" ]; then
+        RESTART_PIDFILE_PRESENT=1
+        [ -f "$NFQWS_PID_FILE" ] || {
+            log_event 'action=restart result=failed reason=pidfile-type'
+            return 1
+        }
+        IFS= read -r RESTART_PIDFILE_VALUE < "$NFQWS_PID_FILE" || true
+        if is_uint "$RESTART_PIDFILE_VALUE" \
+            && pid_has_nfqws_identity "$RESTART_PIDFILE_VALUE"; then
+            RESTART_PIDFILE_VALID=1
+        fi
+    fi
+    if [ "$RESTART_PIDFILE_PRESENT" -eq 1 ] \
+        && [ "$RESTART_PIDFILE_VALID" -ne 1 ]; then
+        if [ "$DISCOVER_NFQWS_COUNT" -eq 0 ] \
+            && remove_confirmed_stale_pidfile; then
+            RESTART_PIDFILE_PRESENT=0
+            RESTART_PIDFILE_VALUE=
+            log_event 'action=restart result=repaired reason=stale-pidfile-removed'
+        else
+            log_event 'action=restart result=failed reason=stale-pidfile'
+            return 1
+        fi
+    fi
+    if [ "$RESTART_PIDFILE_VALID" -eq 1 ]; then
+        [ "$DISCOVER_NFQWS_COUNT" -eq 1 ] \
+            && [ "$RESTART_PIDFILE_VALUE" = "$DISCOVER_NFQWS_PID" ] || {
+                log_event 'action=restart result=failed reason=pidfile-process-mismatch'
+                return 1
+            }
+    fi
+    if [ "$DISCOVER_NFQWS_COUNT" -eq 1 ]; then
+        RESTART_OLD_PID=$DISCOVER_NFQWS_PID
+        RESTART_OLD_START=$(proc_start_token "$RESTART_OLD_PID") || {
+            log_event 'action=restart result=failed reason=process-starttime'
+            return 1
+        }
+    fi
+
+    RESTART_EPOCH=$(now_epoch)
+    [ "$RESTART_EPOCH" -gt 0 ] || {
+        log_event 'action=restart result=deferred reason=clock-invalid'
+        return 1
+    }
+    write_uint_file "$LAST_RESTART_FILE" "$RESTART_EPOCH" || {
+        log_event 'action=restart result=deferred reason=state-write'
+        return 1
+    }
+    log_event 'action=restart result=started'
+
+    if [ "$RESTART_PIDFILE_VALID" -eq 1 ]; then
+        run_unlocked_tracked "$NFQWS_SERVICE" stop >/dev/null 2>&1 || true
+    elif is_uint "$RESTART_OLD_PID"; then
+        # Missing pidfile: stop the exact, preflighted daemon directly first so
+        # S51 can never consume an unrelated stale PID.
+        if pid_has_nfqws_identity "$RESTART_OLD_PID" \
+            && [ "$(proc_start_token "$RESTART_OLD_PID" 2>/dev/null || true)" = "$RESTART_OLD_START" ]; then
+            kill -15 "$RESTART_OLD_PID" 2>/dev/null || {
+                log_event 'action=restart result=failed reason=signal'
+                return 1
+            }
+        fi
+    fi
+    if is_uint "$RESTART_OLD_PID"; then
+        if pid_has_nfqws_identity "$RESTART_OLD_PID" \
+            && [ "$(proc_start_token "$RESTART_OLD_PID" 2>/dev/null || true)" = "$RESTART_OLD_START" ]; then
+            kill -15 "$RESTART_OLD_PID" 2>/dev/null || {
+                log_event 'action=restart result=failed reason=signal'
+                return 1
+            }
+        fi
+        if ! wait_pid_stopped "$RESTART_OLD_PID"; then
+            log_event 'action=restart result=failed reason=stop-timeout'
+            return 1
+        fi
+    fi
+    # Cleanup rules only after the exact process is gone. With no pidfile this
+    # stop path cannot signal an unrelated PID.
+    [ "$RESTART_PIDFILE_VALID" -eq 1 ] \
+        || run_unlocked_tracked "$NFQWS_SERVICE" stop >/dev/null 2>&1 || true
+    discover_live_nfqws || {
+        log_event 'action=restart result=failed reason=post-stop-process-check'
+        return 1
+    }
+    [ "$DISCOVER_NFQWS_COUNT" -eq 0 ] || {
+        log_event 'action=restart result=failed reason=process-remains'
+        return 1
+    }
+    if ! run_unlocked_tracked "$NFQWS_SERVICE" start >/dev/null 2>&1; then
+        log_event 'action=restart result=failed reason=service-start'
+        return 1
+    fi
+    if ! wait_nfqws_started; then
+        log_event 'action=restart result=failed reason=process-not-started'
+        return 1
+    fi
+    run_unlocked sleep "$RESTART_WAIT"
+    if health_check; then
+        log_event 'action=restart result=recovered'
+        return 0
+    fi
+    log_event "action=restart result=unhealthy reason=$HEALTH_REASON"
+    return 1
+}
+
+installed_version() {
+    VERSION_VALUE=unknown
+    [ -x "$OPKG_BIN" ] || { printf '%s\n' "$VERSION_VALUE"; return 0; }
+    ensure_dirs || { printf '%s\n' "$VERSION_VALUE"; return 0; }
+    VERSION_STATUS=$STATE_DIR/opkg-status.$$
+    if run_unlocked_tracked "$OPKG_BIN" status nfqws2-keenetic \
+        > "$VERSION_STATUS" 2>/dev/null; then
+        VERSION_VALUE=$(awk -F': ' '$1 == "Version" { print $2; exit }' \
+            "$VERSION_STATUS" 2>/dev/null)
+    fi
+    rm -f "$VERSION_STATUS" 2>/dev/null || true
+    case "$VERSION_VALUE" in
+        ''|*[!A-Za-z0-9._+~-]*) VERSION_VALUE=unknown ;;
+    esac
+    printf '%s\n' "$VERSION_VALUE"
+}
+
+busybox_applet() {
+    if [ -x "$PREFIX/bin/busybox" ]; then
+        "$PREFIX/bin/busybox" "$@"
+    elif [ "$PREFIX" != /opt ] && [ "${WATCHDOG_REQUIRE_BUSYBOX:-0}" != 1 ]; then
+        # Keep host fallback confined to isolated developer prefixes.  On the
+        # router, losing /opt/bin/busybox must stop the guarded operation.
+        "$@"
+    else
+        return 127
+    fi
+}
+
+config_checksum() {
+    CHECKSUM_FILE=$1
+    if [ ! -f "$CHECKSUM_FILE" ] || [ -L "$CHECKSUM_FILE" ]; then
+        printf '%s\n' missing
+        return 0
+    fi
+
+    CHECKSUM_OUTPUT=$(busybox_applet sha256sum "$CHECKSUM_FILE" 2>/dev/null) \
+        || CHECKSUM_OUTPUT=
+    CHECKSUM_VALUE=$(printf '%s\n' "$CHECKSUM_OUTPUT" | awk '
+        NR == 1 && length($1) == 64 && $1 !~ /[^0-9A-Fa-f]/ {
+            print tolower($1); valid=1; next
+        }
+        { invalid=1 }
+        END { exit(valid && !invalid && NR == 1 ? 0 : 1) }
+    ' 2>/dev/null) || CHECKSUM_VALUE=
+    if [ -n "$CHECKSUM_VALUE" ]; then
+        printf 'sha256:%s\n' "$CHECKSUM_VALUE"
+    else
+        printf '%s\n' unavailable
+        return 1
+    fi
+}
+
+file_size_uint() {
+    FILE_SIZE_VALUE=$(wc -c < "$1" 2>/dev/null) || return 1
+    is_uint "$FILE_SIZE_VALUE"
+}
+
+free_space_for_bytes() {
+    REQUIRED_BYTES=$1
+    is_uint "$REQUIRED_BYTES" || return 1
+    FREE_REQUIRED_KIB=$((MIN_FREE_KIB + (REQUIRED_BYTES + 1023) / 1024))
+    FREE_KIB=$(df -Pk "$PREFIX" 2>/dev/null \
+        | awk 'NR > 1 { value=$4 } END { print value }')
+    is_uint "$FREE_KIB" || return 1
+    [ "$FREE_KIB" -ge "$FREE_REQUIRED_KIB" ]
+}
+
+bounded_copy_exact() {
+    BCE_SOURCE=$1
+    BCE_TARGET=$2
+    BCE_LIMIT=$3
+    BCE_EXPECTED=$4
+    is_uint "$BCE_LIMIT" && is_uint "$BCE_EXPECTED" || return 1
+    [ "$BCE_EXPECTED" -le "$BCE_LIMIT" ] || return 1
+    BCE_TEMP=$BCE_TARGET.tmp.$$
+    rm -f "$BCE_TEMP" 2>/dev/null || true
+    # Bound by the planned size (plus one block to detect concurrent growth),
+    # not by the much larger per-file ceiling.
+    busybox_applet dd if="$BCE_SOURCE" of="$BCE_TEMP" bs=4096 \
+        count=$((BCE_EXPECTED / 4096 + 2)) 2>/dev/null || {
+            rm -f "$BCE_TEMP" 2>/dev/null || true
+            return 1
+        }
+    file_size_uint "$BCE_TEMP" || {
+        rm -f "$BCE_TEMP" 2>/dev/null || true
+        return 1
+    }
+    [ "$FILE_SIZE_VALUE" -eq "$BCE_EXPECTED" ] || {
+        rm -f "$BCE_TEMP" 2>/dev/null || true
+        return 1
+    }
+    chmod 600 "$BCE_TEMP" 2>/dev/null || true
+    mv -f "$BCE_TEMP" "$BCE_TARGET"
+}
+
+remove_backup_stage() {
+    [ "$BACKUP_STAGE_OWNED" -eq 1 ] || return 0
+    case ${BACKUP_STAGE:-} in
+        "$BACKUP_ROOT"/.watchdog-*.tmp) rm -rf "$BACKUP_STAGE" 2>/dev/null || true ;;
+    esac
+    BACKUP_STAGE_OWNED=0
+    BACKUP_STAGE=
+}
+
+create_backup() {
+    [ -f "$NFQWS_CONFIG" ] && [ ! -L "$NFQWS_CONFIG" ] || return 1
+    BACKUP_STAMP=$(date '+%Y%m%d-%H%M%S' 2>/dev/null) || BACKUP_STAMP=unknown-time
+    BACKUP_FINAL=$BACKUP_ROOT/watchdog-$BACKUP_STAMP-$$
+    BACKUP_STAGE=$BACKUP_ROOT/.watchdog-$BACKUP_STAMP-$$.tmp
+    [ ! -e "$BACKUP_FINAL" ] && [ ! -L "$BACKUP_FINAL" ] \
+        && [ ! -e "$BACKUP_STAGE" ] && [ ! -L "$BACKUP_STAGE" ] || return 1
+
+    file_size_uint "$NFQWS_CONFIG" || return 1
+    BACKUP_CONFIG_SIZE=$FILE_SIZE_VALUE
+    [ "$BACKUP_CONFIG_SIZE" -le "$MAX_BACKUP_CONFIG_BYTES" ] || return 1
+    BACKUP_TOTAL=$BACKUP_CONFIG_SIZE
+    BACKUP_USER_SIZE=absent
+    BACKUP_AUTO_SIZE=absent
+    BACKUP_EXCLUDE_SIZE=absent
+    BACKUP_IPSET_SIZE=absent
+    BACKUP_IPSET_EXCLUDE_SIZE=absent
+    for BACKUP_NAME in user.list auto.list exclude.list ipset.list ipset_exclude.list; do
+        BACKUP_SOURCE=$NFQWS_CONFIG_DIR/lists/$BACKUP_NAME
+        [ -f "$BACKUP_SOURCE" ] || continue
+        [ ! -L "$BACKUP_SOURCE" ] || return 1
+        file_size_uint "$BACKUP_SOURCE" || return 1
+        [ "$FILE_SIZE_VALUE" -le "$MAX_BACKUP_LIST_BYTES" ] || return 1
+        case "$BACKUP_NAME" in
+            user.list) BACKUP_USER_SIZE=$FILE_SIZE_VALUE ;;
+            auto.list) BACKUP_AUTO_SIZE=$FILE_SIZE_VALUE ;;
+            exclude.list) BACKUP_EXCLUDE_SIZE=$FILE_SIZE_VALUE ;;
+            ipset.list) BACKUP_IPSET_SIZE=$FILE_SIZE_VALUE ;;
+            ipset_exclude.list) BACKUP_IPSET_EXCLUDE_SIZE=$FILE_SIZE_VALUE ;;
+        esac
+        BACKUP_TOTAL=$((BACKUP_TOTAL + FILE_SIZE_VALUE))
+        [ "$BACKUP_TOTAL" -le "$MAX_BACKUP_TOTAL_BYTES" ] || return 1
+    done
+
+    free_space_for_bytes "$((BACKUP_TOTAL + 65536))" || return 1
+    mkdir "$BACKUP_STAGE" || return 1
+    BACKUP_STAGE_OWNED=1
+    mkdir -p "$BACKUP_STAGE/nfqws2/lists" || { remove_backup_stage; return 1; }
+    chmod 700 "$BACKUP_STAGE" "$BACKUP_STAGE/nfqws2" \
+        "$BACKUP_STAGE/nfqws2/lists" 2>/dev/null || true
+    [ -f "$NFQWS_CONFIG" ] && [ ! -L "$NFQWS_CONFIG" ] \
+        || { remove_backup_stage; return 1; }
+    file_size_uint "$NFQWS_CONFIG" || { remove_backup_stage; return 1; }
+    [ "$FILE_SIZE_VALUE" -eq "$BACKUP_CONFIG_SIZE" ] \
+        || { remove_backup_stage; return 1; }
+    bounded_copy_exact "$NFQWS_CONFIG" "$BACKUP_STAGE/nfqws2/nfqws2.conf" \
+        "$MAX_BACKUP_CONFIG_BYTES" "$BACKUP_CONFIG_SIZE" \
+        || { remove_backup_stage; return 1; }
+    for BACKUP_NAME in user.list auto.list exclude.list ipset.list ipset_exclude.list; do
+        BACKUP_SOURCE=$NFQWS_CONFIG_DIR/lists/$BACKUP_NAME
+        case "$BACKUP_NAME" in
+            user.list) BACKUP_EXPECTED=$BACKUP_USER_SIZE ;;
+            auto.list) BACKUP_EXPECTED=$BACKUP_AUTO_SIZE ;;
+            exclude.list) BACKUP_EXPECTED=$BACKUP_EXCLUDE_SIZE ;;
+            ipset.list) BACKUP_EXPECTED=$BACKUP_IPSET_SIZE ;;
+            ipset_exclude.list) BACKUP_EXPECTED=$BACKUP_IPSET_EXCLUDE_SIZE ;;
+        esac
+        if [ "$BACKUP_EXPECTED" = absent ]; then
+            [ ! -e "$BACKUP_SOURCE" ] && [ ! -L "$BACKUP_SOURCE" ] \
+                || { remove_backup_stage; return 1; }
+            continue
+        fi
+        [ -f "$BACKUP_SOURCE" ] && [ ! -L "$BACKUP_SOURCE" ] \
+            || { remove_backup_stage; return 1; }
+        file_size_uint "$BACKUP_SOURCE" || { remove_backup_stage; return 1; }
+        [ "$FILE_SIZE_VALUE" -eq "$BACKUP_EXPECTED" ] \
+            || { remove_backup_stage; return 1; }
+        bounded_copy_exact "$BACKUP_SOURCE" \
+            "$BACKUP_STAGE/nfqws2/lists/$BACKUP_NAME" \
+            "$MAX_BACKUP_LIST_BYTES" "$BACKUP_EXPECTED" \
+            || { remove_backup_stage; return 1; }
+    done
+
+    BACKUP_VERSION=$(installed_version)
+    {
+        printf 'schema=1\n'
+        printf 'package=nfqws2-keenetic\n'
+        printf 'version=%s\n' "$BACKUP_VERSION"
+        printf 'created=%s\n' "$BACKUP_STAMP"
+    } > "$BACKUP_STAGE/manifest.txt" || { remove_backup_stage; return 1; }
+    chmod 600 "$BACKUP_STAGE/manifest.txt" "$BACKUP_STAGE/nfqws2/nfqws2.conf" \
+        "$BACKUP_STAGE/nfqws2/lists"/* 2>/dev/null || true
+    free_space_for_bytes 0 || { remove_backup_stage; return 1; }
+    mv "$BACKUP_STAGE" "$BACKUP_FINAL" || { remove_backup_stage; return 1; }
+    CREATED_BACKUP=$BACKUP_FINAL
+    BACKUP_STAGE_OWNED=0
+    BACKUP_STAGE=
+    return 0
+}
+
+free_space_is_sufficient() {
+    FREE_KIB=$(df -Pk "$PREFIX" 2>/dev/null | awk 'NR > 1 { value=$4 } END { print value }')
+    is_uint "$FREE_KIB" || return 1
+    [ "$FREE_KIB" -ge "$MIN_FREE_KIB" ]
+}
+
+update_due() {
+    CURRENT_EPOCH=$(now_epoch)
+    [ "$CURRENT_EPOCH" -gt 0 ] || return 1
+    normalized_due_timestamp "$LAST_UPDATE_FILE" "$CURRENT_EPOCH" last-update \
+        || return 1
+    LAST_UPDATE=$DUE_TIMESTAMP
+    [ "$LAST_UPDATE" -ne 0 ] || return 0
+    UPDATE_AGE=$((CURRENT_EPOCH - LAST_UPDATE))
+    [ "$UPDATE_AGE" -ge "$UPDATE_COOLDOWN" ]
+}
+
+targeted_upgrade() {
+    [ -x "$OPKG_BIN" ] || {
+        log_event 'action=upgrade result=skipped reason=opkg-missing'
+        return 1
+    }
+    if ! free_space_is_sufficient; then
+        log_event 'action=upgrade result=skipped reason=low-space'
+        return 1
+    fi
+    UPDATE_EPOCH=$(now_epoch)
+    [ "$UPDATE_EPOCH" -gt 0 ] || {
+        log_event 'action=upgrade result=skipped reason=clock-invalid'
+        return 1
+    }
+    write_uint_file "$LAST_UPDATE_FILE" "$UPDATE_EPOCH" || {
+        log_event 'action=upgrade result=deferred reason=state-write'
+        return 1
+    }
+
+    BEFORE_VERSION=$(installed_version)
+    if ! BEFORE_CHECKSUM=$(config_checksum "$NFQWS_CONFIG"); then
+        log_event 'action=upgrade result=skipped reason=config-checksum-unavailable'
+        return 1
+    fi
+    log_event "action=upgrade result=checking current=$BEFORE_VERSION"
+
+    if ! run_unlocked_tracked "$OPKG_BIN" update >/dev/null 2>&1; then
+        log_event 'action=upgrade result=failed stage=index-refresh'
+        return 1
+    fi
+    [ "$STOP_REQUESTED" -eq 0 ] || {
+        log_event 'action=upgrade result=deferred reason=shutdown-requested'
+        return 1
+    }
+    if ! free_space_is_sufficient; then
+        log_event 'action=upgrade result=skipped reason=low-space-after-index-refresh'
+        return 1
+    fi
+
+    UPGRADABLE_FILE=$STATE_DIR/list-upgradable.$$
+    if ! run_unlocked_tracked "$OPKG_BIN" list-upgradable \
+        > "$UPGRADABLE_FILE" 2>/dev/null; then
+        rm -f "$UPGRADABLE_FILE" 2>/dev/null || true
+        log_event 'action=upgrade result=failed stage=list-upgradable'
+        return 1
+    fi
+    AVAILABLE_VERSION=$(awk '$1 == "nfqws2-keenetic" { print $NF; exit }' \
+        "$UPGRADABLE_FILE" 2>/dev/null)
+    rm -f "$UPGRADABLE_FILE" 2>/dev/null || true
+    [ "$STOP_REQUESTED" -eq 0 ] || {
+        log_event 'action=upgrade result=deferred reason=shutdown-requested'
+        return 1
+    }
+    case "$AVAILABLE_VERSION" in
+        '' )
+            log_event 'action=upgrade result=not-available'
+            return 2
+            ;;
+        *[!A-Za-z0-9._+~-]*) AVAILABLE_VERSION=available ;;
+    esac
+
+    if ! run_unlocked_tracked "$OPKG_BIN" --noaction upgrade nfqws2-keenetic \
+        >/dev/null 2>&1; then
+        log_event 'action=upgrade result=failed stage=dry-run'
+        return 1
+    fi
+    [ "$STOP_REQUESTED" -eq 0 ] || {
+        log_event 'action=upgrade result=deferred reason=shutdown-requested'
+        return 1
+    }
+    if ! free_space_is_sufficient; then
+        log_event 'action=upgrade result=skipped reason=low-space-before-package-install'
+        return 1
+    fi
+    # Finalize a backup only after a real candidate exists and its exact-target
+    # dry-run succeeds. Failed refresh/no-candidate cycles must not leak backups.
+    if ! create_backup; then
+        log_event 'action=upgrade result=skipped reason=backup-failed'
+        return 1
+    fi
+    [ "$STOP_REQUESTED" -eq 0 ] || {
+        log_event "action=upgrade result=deferred reason=shutdown-requested backup=$CREATED_BACKUP"
+        return 1
+    }
+    if ! free_space_is_sufficient; then
+        log_event 'action=upgrade result=skipped reason=low-space-after-backup'
+        return 1
+    fi
+
+    [ "$STOP_REQUESTED" -eq 0 ] || {
+        log_event "action=upgrade result=deferred reason=shutdown-requested backup=$CREATED_BACKUP"
+        return 1
+    }
+    log_event "action=upgrade result=started target=$AVAILABLE_VERSION backup=$CREATED_BACKUP trust=configured-feeds"
+    if ! run_unlocked_tracked "$OPKG_BIN" upgrade nfqws2-keenetic >/dev/null 2>&1; then
+        log_event 'action=upgrade result=failed stage=package-install'
+        run_unlocked sleep "$RESTART_WAIT"
+        health_check || restart_nfqws2 || true
+        return 1
+    fi
+
+    run_unlocked sleep "$RESTART_WAIT"
+    if ! health_check; then
+        restart_nfqws2 || {
+            log_event 'action=upgrade result=unhealthy backup=retained'
+            return 1
+        }
+    fi
+
+    AFTER_VERSION=$(installed_version)
+    if ! AFTER_CHECKSUM=$(config_checksum "$NFQWS_CONFIG"); then
+        log_event 'action=upgrade notice=config-checksum-unavailable backup=retained'
+        AFTER_CHECKSUM=$BEFORE_CHECKSUM
+    elif [ "$BEFORE_CHECKSUM" != "$AFTER_CHECKSUM" ]; then
+        log_event 'action=upgrade notice=config-changed backup=retained'
+    fi
+    log_event "action=upgrade result=healthy version=$AFTER_VERSION"
+    return 0
+}
+
+reset_failures() {
+    write_uint_file "$FAILURE_FILE" 0
+}
+
+check_cycle() {
+    if health_check; then
+        PREVIOUS_FAILURES=$(read_uint_file "$FAILURE_FILE" 0)
+        if [ "$PREVIOUS_FAILURES" -gt 0 ]; then
+            log_event 'health=ok failures=reset'
+            reset_failures || {
+                log_event 'health=ok result=failed reason=state-write'
+                return 1
+            }
+        elif ! uint_file_is_valid "$FAILURE_FILE"; then
+            reset_failures || {
+                log_event 'health=ok result=failed reason=state-repair'
+                return 1
+            }
+        fi
+        return 0
+    fi
+
+    PREVIOUS_FAILURES=$(read_uint_file "$FAILURE_FILE" 0)
+    if [ "$PREVIOUS_FAILURES" -gt 1000000 ]; then
+        log_event 'health=failed state=rebased field=consecutive-failures reason=out-of-range'
+        PREVIOUS_FAILURES=0
+        write_uint_file "$FAILURE_FILE" 0 || return 1
+    fi
+    log_event "health=failed reason=$HEALTH_REASON previous=$PREVIOUS_FAILURES"
+    [ "$STOP_REQUESTED" -eq 0 ] || return 1
+
+    if restart_due "$PREVIOUS_FAILURES"; then
+        [ "$STOP_REQUESTED" -eq 0 ] || return 1
+        if restart_nfqws2; then
+            reset_failures || {
+                log_event 'action=restart result=recovered reason=state-write-failed'
+                return 1
+            }
+            return 0
+        fi
+    else
+        log_event 'action=restart result=deferred reason=cooldown'
+    fi
+
+    FAILURE_COUNT=$((PREVIOUS_FAILURES + 1))
+    write_uint_file "$FAILURE_FILE" "$FAILURE_COUNT" || {
+        log_event 'health=failed result=deferred reason=state-write'
+        return 1
+    }
+    log_event "health=failed consecutive=$FAILURE_COUNT"
+
+    [ "$FAILURE_COUNT" -ge "$FAILURE_THRESHOLD" ] || return 1
+    if [ "$AUTO_UPGRADE" -ne 1 ]; then
+        log_event 'action=upgrade result=disabled'
+        return 1
+    fi
+    if ! update_due; then
+        log_event 'action=upgrade result=deferred reason=cooldown'
+        return 1
+    fi
+    [ "$STOP_REQUESTED" -eq 0 ] || return 1
+
+    targeted_upgrade
+    UPGRADE_RESULT=$?
+    if [ "$UPGRADE_RESULT" -eq 0 ]; then
+        reset_failures || {
+            log_event 'action=upgrade result=healthy reason=state-write-failed'
+            return 1
+        }
+        return 0
+    fi
+    return 1
+}
+
+print_status() {
+    STATUS_FAILURES=$(read_uint_file "$FAILURE_FILE" 0)
+    STATUS_LAST_UPDATE=$(read_uint_file "$LAST_UPDATE_FILE" 0)
+    if health_check; then
+        printf 'health=ok failures=%s last_update=%s\n' "$STATUS_FAILURES" "$STATUS_LAST_UPDATE"
+        return 0
+    fi
+    printf 'health=failed reason=%s failures=%s last_update=%s\n' \
+        "$HEALTH_REASON" "$STATUS_FAILURES" "$STATUS_LAST_UPDATE"
+    return 1
+}
+
+print_baseline() {
+    if print_status; then
+        printf '%s\n' 'baseline=stable test=VK-300'
+        return 0
+    fi
+    printf '%s\n' 'baseline=deviation test=VK-300'
+    return 1
+}
+
+run_once() {
+    FOREGROUND=1
+    if ! acquire_action_lock; then
+        printf '%s\n' 'watchdog=busy'
+        return 2
+    fi
+    trap 'release_all_locks' 0
+    trap 'request_stop 129' 1
+    trap 'request_stop 130' 2
+    trap 'request_stop 143' 15
+    check_cycle && ONCE_RESULT=0 || ONCE_RESULT=$?
+    [ "$STOP_REQUESTED" -eq 0 ] || return "$REQUESTED_EXIT_CODE"
+    return "$ONCE_RESULT"
+}
+
+run_loop() {
+    if ! acquire_daemon_lock; then
+        return 2
+    fi
+    trap 'release_all_locks' 0
+    trap '' 1
+    trap 'request_stop 0' 2 15
+    log_event 'watchdog=started'
+    while :; do
+        [ "$STOP_REQUESTED" -eq 0 ] || break
+        if acquire_action_lock; then
+            check_cycle || true
+            release_action_lock || exit 1
+        else
+            log_event 'action=cycle result=skipped reason=busy'
+        fi
+        [ "$STOP_REQUESTED" -eq 0 ] || break
+        (
+            exec 8>&- 9>&-
+            exec sleep "$WATCH_INTERVAL"
+        ) &
+        SLEEP_PID=$!
+        if [ "$STOP_REQUESTED" -ne 0 ]; then
+            kill "$SLEEP_PID" 2>/dev/null || true
+        fi
+        wait "$SLEEP_PID" 2>/dev/null || true
+        SLEEP_PID=
+        [ "$STOP_REQUESTED" -eq 0 ] || break
+    done
+    log_event 'watchdog=stopped'
+    return 0
+}
+
+usage() {
+    printf '%s\n' 'usage: nfqws2-watchdog {run|once|status|dry-run|baseline}'
+}
+
+validate_settings
+
+case ${1:-} in
+    run) run_loop ;;
+    once) run_once ;;
+    status|dry-run) print_status ;;
+    baseline) print_baseline ;;
+    rain)
+        printf '%s\n' 'All those moments will be lost in time, like tears in rain. — Rutger Hauer'
+        ;;
+    force)
+        printf '%s\n' 'May the NFQUEUE be with you.'
+        ;;
+    *) usage; exit 2 ;;
+esac

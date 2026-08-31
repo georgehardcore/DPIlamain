@@ -1,0 +1,79 @@
+name: Bug report
+description: Ошибка watchdog, doctor, install или recovery
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Не прикладывайте router backup, recovery snapshot, пароли, ключи,
+        endpoints, IP/MAC клиентов или платёжные данные.
+
+  - type: input
+    id: model
+    attributes:
+      label: Модель роутера
+      placeholder: Keenetic/Netcraze model, без серийного номера
+    validations:
+      required: true
+
+  - type: input
+    id: firmware
+    attributes:
+      label: Версия прошивки
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Версии nfqws2-watchdog и nfqws2-keenetic
+      placeholder: Вывод Version из opkg status, без полного конфига
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Компонент
+      options:
+        - watchdog
+        - doctor
+        - installer/dependencies
+        - snapshot/restore
+        - package/build
+        - documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Вывод nfqws2-doctor full
+      render: text
+      description: Прочитайте вывод глазами перед публикацией.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: Что запустили, что ожидали, что произошло
+    validations:
+      required: true
+
+  - type: textarea
+    id: safe_log
+    attributes:
+      label: Безопасный watchdog log
+      description: Необязательно; только последние строки nfqws2-watchdog.log.
+      render: text
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Проверка приватности
+      options:
+        - label: Я удалил пароли, ключи, endpoints, IP/MAC, snapshots и полный router config.
+          required: true

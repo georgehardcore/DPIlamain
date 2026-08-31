@@ -1,0 +1,1634 @@
+#!/bin/sh
+
+# Create, verify, and restore a narrow nfqws2 configuration snapshot.
+# The archive is decompressed once into a size-bounded private tar file. Members
+# are never extracted by pathname: whitelisted regular files are streamed into
+# fixed destinations below a private work directory.
+
+set -u
+umask 077
+
+PREFIX=${RECOVERY_PREFIX:-/opt}
+PATH="$PREFIX/sbin:$PREFIX/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+
+NFQWS_DIR=${NFQWS_DIR:-$PREFIX/etc/nfqws2}
+WATCHDOG_CONF=${WATCHDOG_CONF:-$PREFIX/etc/nfqws2-watchdog.conf}
+NFQWS_SERVICE=${NFQWS_SERVICE:-$PREFIX/etc/init.d/S51nfqws2}
+WATCHDOG_SERVICE=${WATCHDOG_SERVICE:-$PREFIX/etc/init.d/S52nfqws2-watchdog}
+NFQWS_BIN=${NFQWS_BIN:-$PREFIX/usr/bin/nfqws2}
+NFQWS_PID_FILE=${NFQWS_PID_FILE:-$PREFIX/var/run/nfqws2.pid}
+BACKUP_DIR=${RECOVERY_BACKUP_DIR:-$PREFIX/var/backups/nfqws2-recovery}
+WORK_ROOT=${RECOVERY_WORK_ROOT:-$PREFIX/var/lib/nfqws2-watchdog/recovery-work}
+OPKG_BIN=${OPKG_BIN:-$PREFIX/bin/opkg}
+PIDOF_BIN=${PIDOF_BIN:-$PREFIX/bin/pidof}
+FLOCK_BIN=${FLOCK_BIN:-$PREFIX/bin/flock}
+LOCK_FILE=${RECOVERY_LOCK_FILE:-$PREFIX/var/run/nfqws2-recovery.flock}
+WATCHDOG_RUN_LOCK_FILE=${RECOVERY_WATCHDOG_LOCK_FILE:-$PREFIX/var/run/nfqws2-watchdog-action.flock}
+
+# A snapshot contains text configuration only. The compressed input, the single
+# uncompressed tar, each member, and the aggregate extracted data are bounded.
+MAX_ARCHIVE_BYTES=${RECOVERY_MAX_ARCHIVE_BYTES:-8388608}
+MAX_TAR_BYTES=${RECOVERY_MAX_TAR_BYTES:-33554432}
+MAX_TOTAL_MEMBER_BYTES=${RECOVERY_MAX_TOTAL_MEMBER_BYTES:-25165824}
+MAX_CONFIG_BYTES=1048576
+MAX_LIST_BYTES=4194304
+MAX_SMALL_BYTES=65536
+MIN_FREE_KIB=${RECOVERY_MIN_FREE_KIB:-8192}
+# Keep a small allocation/metadata cushion above MIN_FREE_KIB while a bounded
+# stream is being written.  The stream limit is reduced to the live headroom;
+# this lets small snapshots work on small Entware volumes without allowing a
+# gzip bomb or a large member to consume the protected free-space floor.
+STREAM_SPACE_GUARD_KIB=256
+STREAM_WRITE_SLACK_BYTES=4096
+COPY_SPACE_GUARD_BYTES=65536
+SNAPSHOT_STAGE_GUARD_BYTES=524288
+
+WORK_DIR=
+TRANSACTION_ACTIVE=0
+ROLLBACK_READY=0
+WRITES_STARTED=0
+PRESERVE_WORK_DIR=0
+NFQWS_WAS_RUNNING=0
+WATCHDOG_WAS_RUNNING=0
+NFQWS_ORIGINAL_PID=
+NFQWS_ORIGINAL_START=
+NFQWS_STATE_CAPTURED=0
+WATCHDOG_STOPPED_BY_US=0
+LOCK_HELD=0
+WATCHDOG_RUN_LOCK_HELD=0
+STREAM_PIPE=
+STREAM_WRITER_PID=
+LAST_SNAPSHOT=
+WORK_DIR_OWNED=0
+ROLLBACK_TOTAL_BYTES=0
+ROLLBACK_IN_PROGRESS=0
+SIGNAL_REQUESTED=0
+REQUESTED_EXIT_CODE=130
+ACTIVE_CHILD_PID=
+CHECKSUM_STATUS=unchecked
+CLEANUP_RUNNING=0
+BOUNDED_SPACE_LIMIT=0
+BOUNDED_SPACE_CLAMPED=0
+BOUNDED_STREAM_ERROR=
+
+is_uint() {
+    case ${1:-} in
+        ''|*[!0-9]*) return 1 ;;
+        0) return 0 ;;
+        0*) return 1 ;;
+        *) [ "${#1}" -le 18 ] ;;
+    esac
+}
+
+is_mode() {
+    case ${1:-} in
+        [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Entware BusyBox 1.37 stat implements only -l/-t, while GNU/coreutils stat
+# implements the formatted -c interface used by development hosts.  Prefer the
+# unambiguous formatted result, then decode BusyBox's stable terse tail.  The
+# final ls fallback keeps the recovery tools usable with smaller stat builds;
+# only fixed numeric fields are retained, so whitespace in a pathname is never
+# re-parsed as metadata.
+normalize_mode_value() {
+    case ${1:-} in
+        [0-7]) METADATA_NORMALIZED_MODE=00$1 ;;
+        [0-7][0-7]) METADATA_NORMALIZED_MODE=0$1 ;;
+        [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) METADATA_NORMALIZED_MODE=$1 ;;
+        *) return 1 ;;
+    esac
+}
+
+read_file_metadata() {
+    RFM_PATH=$1
+    FILE_MODE=
+    FILE_UID=
+    FILE_GID=
+
+    RFM_VALUE=$(stat -c '%a %u %g' "$RFM_PATH" 2>/dev/null) || RFM_VALUE=
+    set -- $RFM_VALUE
+    if [ "$#" -eq 3 ] && normalize_mode_value "$1" \
+        && is_uint "$2" && is_uint "$3"; then
+        FILE_MODE=$METADATA_NORMALIZED_MODE
+        FILE_UID=$2
+        FILE_GID=$3
+        return 0
+    fi
+
+    RFM_VALUE=$(stat -t "$RFM_PATH" 2>/dev/null) || RFM_VALUE=
+    RFM_FIELDS=
+    case "$RFM_VALUE" in
+        "$RFM_PATH "*)
+            RFM_TAIL=${RFM_VALUE#"$RFM_PATH "}
+            set -- $RFM_TAIL
+            [ "$#" -eq 14 ] && RFM_FIELDS="$3 $4 $5"
+            ;;
+    esac
+    set -- $RFM_FIELDS
+    if [ "$#" -eq 3 ]; then
+        case "$1" in
+            ''|*[!0-9A-Fa-f]*) RFM_RAW_MODE= ;;
+            *) RFM_RAW_MODE=$1 ;;
+        esac
+        if [ -n "$RFM_RAW_MODE" ] && [ "${#RFM_RAW_MODE}" -le 8 ] \
+            && is_uint "$2" && is_uint "$3"; then
+            RFM_MODE_BITS=$((0x$RFM_RAW_MODE & 4095))
+            RFM_MODE_OCTAL=$(printf '%o' "$RFM_MODE_BITS" 2>/dev/null) \
+                || RFM_MODE_OCTAL=
+            if normalize_mode_value "$RFM_MODE_OCTAL"; then
+                FILE_MODE=$METADATA_NORMALIZED_MODE
+                FILE_UID=$2
+                FILE_GID=$3
+                return 0
+            fi
+        fi
+    fi
+
+    RFM_VALUE=$(LC_ALL=C ls -ldn "$RFM_PATH" 2>/dev/null) || return 1
+    RFM_FIELDS=$(printf '%s\n' "$RFM_VALUE" | awk '
+        NR == 1 && NF >= 4 { print $1, $3, $4; found=1; exit }
+        END { if (!found) exit 1 }
+    ' 2>/dev/null) || return 1
+    set -- $RFM_FIELDS
+    [ "$#" -eq 3 ] && is_uint "$2" && is_uint "$3" || return 1
+    RFM_MODE=$(printf '%s\n' "$1" | awk '
+        {
+            p=$0
+            if (length(p) == 11) {
+                marker=substr(p,11,1)
+                if (marker != "+" && marker != "." && marker != "@") exit 1
+                p=substr(p,1,10)
+            }
+            if (length(p) != 10 || substr(p,1,1) !~ /^[-d]$/ \
+                || substr(p,2,1) !~ /^[-r]$/ || substr(p,3,1) !~ /^[-w]$/ \
+                || substr(p,4,1) !~ /^[-xSs]$/ || substr(p,5,1) !~ /^[-r]$/ \
+                || substr(p,6,1) !~ /^[-w]$/ || substr(p,7,1) !~ /^[-xSs]$/ \
+                || substr(p,8,1) !~ /^[-r]$/ || substr(p,9,1) !~ /^[-w]$/ \
+                || substr(p,10,1) !~ /^[-xTt]$/) exit 1
+            u=(substr(p,2,1)=="r" ? 4 : 0) + (substr(p,3,1)=="w" ? 2 : 0) \
+                + (substr(p,4,1) ~ /^[xs]$/ ? 1 : 0)
+            g=(substr(p,5,1)=="r" ? 4 : 0) + (substr(p,6,1)=="w" ? 2 : 0) \
+                + (substr(p,7,1) ~ /^[xs]$/ ? 1 : 0)
+            o=(substr(p,8,1)=="r" ? 4 : 0) + (substr(p,9,1)=="w" ? 2 : 0) \
+                + (substr(p,10,1) ~ /^[xt]$/ ? 1 : 0)
+            special=(substr(p,4,1) ~ /^[Ss]$/ ? 4 : 0) \
+                + (substr(p,7,1) ~ /^[Ss]$/ ? 2 : 0) \
+                + (substr(p,10,1) ~ /^[Tt]$/ ? 1 : 0)
+            if (special) printf "%d%d%d%d\n", special, u, g, o
+            else printf "%d%d%d\n", u, g, o
+        }
+    ' 2>/dev/null) || return 1
+    normalize_mode_value "$RFM_MODE" || return 1
+    FILE_MODE=$METADATA_NORMALIZED_MODE
+    FILE_UID=$2
+    FILE_GID=$3
+}
+
+busybox_applet() {
+    if [ -x "$PREFIX/bin/busybox" ]; then
+        "$PREFIX/bin/busybox" "$@"
+    elif [ "$PREFIX" != /opt ] && [ "${RECOVERY_REQUIRE_BUSYBOX:-0}" != 1 ]; then
+        # A host fallback is useful only for an isolated developer prefix.
+        # Production /opt must never drift to a different implementation in
+        # /usr/bin after the Entware multiplexer disappears or loses +x.
+        "$@"
+    else
+        return 127
+    fi
+}
+
+# Preserve the producer PID while selecting the guaranteed Entware BusyBox
+# applet.  The host fallback exists only for an isolated test prefix that does
+# not contain /opt/bin/busybox.
+exec_busybox_applet() {
+    if [ -x "$PREFIX/bin/busybox" ]; then
+        exec "$PREFIX/bin/busybox" "$@"
+    elif [ "$PREFIX" != /opt ] && [ "${RECOVERY_REQUIRE_BUSYBOX:-0}" != 1 ]; then
+        exec "$@"
+    else
+        exit 127
+    fi
+}
+
+file_size_at_most() {
+    FSAM_FILE=$1
+    FSAM_LIMIT=$2
+    FSAM_SIZE=$(wc -c < "$FSAM_FILE" 2>/dev/null) || return 1
+    is_uint "$FSAM_SIZE" || return 1
+    [ "$FSAM_SIZE" -le "$FSAM_LIMIT" ]
+}
+
+file_size_uint() {
+    FILE_SIZE_VALUE=$(wc -c < "$1" 2>/dev/null) || return 1
+    is_uint "$FILE_SIZE_VALUE"
+}
+
+free_kib_for_path() {
+    FKP_PATH=$1
+    FREE_KIB_VALUE=$(df -Pk "$FKP_PATH" 2>/dev/null \
+        | awk 'NR > 1 { value=$4 } END { print value }')
+    is_uint "$FREE_KIB_VALUE"
+}
+
+free_space_for_bytes() {
+    FSB_PATH=$1
+    FSB_EXTRA=$2
+    is_uint "$MIN_FREE_KIB" && is_uint "$FSB_EXTRA" || return 1
+    free_kib_for_path "$FSB_PATH" || return 1
+    FSB_REQUIRED=$((MIN_FREE_KIB + (FSB_EXTRA + 1023) / 1024))
+    [ "$FREE_KIB_VALUE" -ge "$FSB_REQUIRED" ]
+}
+
+bounded_space_limit() {
+    BSL_PATH=$1
+    BSL_REQUESTED=$2
+    is_uint "$MIN_FREE_KIB" && is_uint "$BSL_REQUESTED" || return 1
+    free_kib_for_path "$BSL_PATH" || return 1
+    [ "$FREE_KIB_VALUE" -ge "$MIN_FREE_KIB" ] || return 1
+    BSL_EXCESS_KIB=$((FREE_KIB_VALUE - MIN_FREE_KIB))
+    BSL_REQUEST_KIB=$(((BSL_REQUESTED + STREAM_WRITE_SLACK_BYTES + 1023) / 1024))
+    BSL_FULL_KIB=$((STREAM_SPACE_GUARD_KIB + BSL_REQUEST_KIB))
+    BOUNDED_SPACE_CLAMPED=0
+    if [ "$BSL_EXCESS_KIB" -ge "$BSL_FULL_KIB" ]; then
+        BOUNDED_SPACE_LIMIT=$BSL_REQUESTED
+        return 0
+    fi
+    [ "$BSL_EXCESS_KIB" -gt "$STREAM_SPACE_GUARD_KIB" ] || return 1
+    BSL_SAFE_KIB=$((BSL_EXCESS_KIB - STREAM_SPACE_GUARD_KIB))
+    BSL_SAFE_BYTES=$((BSL_SAFE_KIB * 1024))
+    [ "$BSL_SAFE_BYTES" -gt "$STREAM_WRITE_SLACK_BYTES" ] || return 1
+    BOUNDED_SPACE_LIMIT=$((BSL_SAFE_BYTES - STREAM_WRITE_SLACK_BYTES))
+    [ "$BOUNDED_SPACE_LIMIT" -gt 0 ] || return 1
+    BOUNDED_SPACE_CLAMPED=1
+}
+
+ensure_private_dir() {
+    EPD_DIR=$1
+    [ ! -L "$EPD_DIR" ] || return 1
+    mkdir -p "$EPD_DIR" || return 1
+    [ -d "$EPD_DIR" ] && [ ! -L "$EPD_DIR" ] || return 1
+    if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+        chown 0:0 "$EPD_DIR" 2>/dev/null || return 1
+    fi
+    chmod 700 "$EPD_DIR" 2>/dev/null || return 1
+    read_file_metadata "$EPD_DIR" || return 1
+    [ "$FILE_MODE" = 700 ] || return 1
+    if [ "$PREFIX" = /opt ]; then
+        [ "$FILE_UID:$FILE_GID" = 0:0 ] || return 1
+    fi
+    return 0
+}
+
+compute_sha256() {
+    CSF_INPUT=$1
+    CSF_OUTPUT=$2
+    [ -f "$CSF_INPUT" ] && [ ! -L "$CSF_INPUT" ] || return 1
+    [ ! -e "$CSF_OUTPUT" ] && [ ! -L "$CSF_OUTPUT" ] || return 1
+    if ! busybox_applet sha256sum "$CSF_INPUT" > "$CSF_OUTPUT" 2>/dev/null; then
+        rm -f "$CSF_OUTPUT" 2>/dev/null || true
+        return 1
+    fi
+    CSF_HASH=$(awk 'NR == 1 { print tolower($1); found=1; next } { extra=1 }
+        END { if (!found || extra) exit 1 }' "$CSF_OUTPUT" 2>/dev/null) || {
+            rm -f "$CSF_OUTPUT" 2>/dev/null || true
+            return 1
+        }
+    case "$CSF_HASH" in
+        *[!0-9a-f]*|'') rm -f "$CSF_OUTPUT" 2>/dev/null || true; return 1 ;;
+    esac
+    [ "${#CSF_HASH}" -eq 64 ] || {
+        rm -f "$CSF_OUTPUT" 2>/dev/null || true
+        return 1
+    }
+    rm -f "$CSF_OUTPUT" 2>/dev/null || return 1
+    SHA256_VALUE=$CSF_HASH
+}
+
+verify_adjacent_checksum() {
+    VAC_ORIGINAL=$1
+    VAC_FROZEN=$2
+    VAC_SIDECAR=$VAC_ORIGINAL.sha256
+    if [ ! -e "$VAC_SIDECAR" ] && [ ! -L "$VAC_SIDECAR" ]; then
+        CHECKSUM_STATUS=absent
+        return 0
+    fi
+    [ -f "$VAC_SIDECAR" ] && [ ! -L "$VAC_SIDECAR" ] \
+        && file_size_at_most "$VAC_SIDECAR" 4096 || return 1
+    VAC_LINES=$(wc -l < "$VAC_SIDECAR" 2>/dev/null) || return 1
+    [ "$VAC_LINES" -eq 1 ] || return 1
+    IFS= read -r VAC_LINE < "$VAC_SIDECAR" || return 1
+    VAC_EXPECTED=$(printf '%s\n' "$VAC_LINE" | awk '{ print tolower(substr($0,1,64)) }')
+    VAC_REST=$(printf '%s\n' "$VAC_LINE" | awk '{ print substr($0,65) }')
+    case "$VAC_EXPECTED" in *[!0-9a-f]*|'') return 1 ;; esac
+    [ "${#VAC_EXPECTED}" -eq 64 ] || return 1
+    [ "$VAC_REST" = "  ${VAC_ORIGINAL##*/}" ] || return 1
+    VAC_HASH_TMP=$WORK_DIR/checksum.actual.$$
+    compute_sha256 "$VAC_FROZEN" "$VAC_HASH_TMP" || return 1
+    [ "$SHA256_VALUE" = "$VAC_EXPECTED" ] || return 1
+    CHECKSUM_STATUS=verified
+    return 0
+}
+
+bounded_copy_exact() {
+    BCE_SOURCE=$1; BCE_TARGET=$2; BCE_LIMIT=$3; BCE_EXPECTED=$4
+    is_uint "$BCE_LIMIT" && is_uint "$BCE_EXPECTED" || return 1
+    [ "$BCE_EXPECTED" -le "$BCE_LIMIT" ] || return 1
+    [ -f "$BCE_SOURCE" ] && [ ! -L "$BCE_SOURCE" ] || return 1
+    BCE_PARENT=$(dirname "$BCE_TARGET")
+    [ -d "$BCE_PARENT" ] && [ ! -L "$BCE_PARENT" ] || return 1
+    free_space_for_bytes "$BCE_PARENT" \
+        "$((BCE_EXPECTED + COPY_SPACE_GUARD_BYTES))" || return 1
+    BCE_TEMP=$BCE_TARGET.tmp.$$
+    [ ! -e "$BCE_TEMP" ] && [ ! -L "$BCE_TEMP" ] || return 1
+    busybox_applet dd if="$BCE_SOURCE" of="$BCE_TEMP" bs=4096 \
+        count=$((BCE_EXPECTED / 4096 + 2)) 2>/dev/null || {
+            rm -f "$BCE_TEMP" 2>/dev/null || true; return 1;
+        }
+    file_size_uint "$BCE_TEMP" || { rm -f "$BCE_TEMP"; return 1; }
+    [ "$FILE_SIZE_VALUE" -eq "$BCE_EXPECTED" ] || {
+        rm -f "$BCE_TEMP" 2>/dev/null || true; return 1;
+    }
+    chmod 600 "$BCE_TEMP" 2>/dev/null || {
+        rm -f "$BCE_TEMP" 2>/dev/null || true; return 1;
+    }
+    mv -f "$BCE_TEMP" "$BCE_TARGET"
+}
+
+require_runtime_identity() {
+    RRI_UID=$(id -u 2>/dev/null) || return 1
+    if [ "$PREFIX" = /opt ] && [ "$RRI_UID" -ne 0 ]; then
+        printf '%s\n' 'error=root-required' >&2
+        return 1
+    fi
+    return 0
+}
+
+pid_has_nfqws_identity() {
+    PHNI_PID=${1:-}
+    is_uint "$PHNI_PID" || return 1
+    kill -0 "$PHNI_PID" 2>/dev/null || return 1
+    [ -r "/proc/$PHNI_PID/cmdline" ] || return 1
+    tr '\000' '\n' < "/proc/$PHNI_PID/cmdline" 2>/dev/null \
+        | awk -v binary="$NFQWS_BIN" -v allow_script="${NFQWS_ALLOW_SCRIPT_IDENTITY:-0}" '
+            NR == 1 { first=$0 }
+            NR == 2 { second=$0 }
+            END { exit(first == binary || (allow_script == 1 && second == binary) ? 0 : 1) }
+        '
+}
+
+proc_start_token() {
+    PST_PID=${1:-}
+    is_uint "$PST_PID" || return 1
+    [ -r "/proc/$PST_PID/stat" ] || return 1
+    IFS= read -r PST_LINE < "/proc/$PST_PID/stat" || return 1
+    PST_TAIL=${PST_LINE##*) }
+    [ "$PST_TAIL" != "$PST_LINE" ] || return 1
+    set -- $PST_TAIL
+    [ "$#" -ge 20 ] || return 1
+    is_uint "${20}" || return 1
+    printf '%s\n' "${20}"
+}
+
+nfqws_is_running() {
+    NFQWS_RUNNING_PID=
+    [ -f "$NFQWS_PID_FILE" ] && [ ! -L "$NFQWS_PID_FILE" ] \
+        && [ -r "$NFQWS_PID_FILE" ] || return 1
+    IFS= read -r NFQWS_RUNNING_PID < "$NFQWS_PID_FILE" || [ -n "$NFQWS_RUNNING_PID" ]
+    pid_has_nfqws_identity "$NFQWS_RUNNING_PID"
+}
+
+discover_live_nfqws() {
+    DISCOVER_NFQWS_COUNT=0
+    DISCOVER_NFQWS_PID=
+    [ -x "$PIDOF_BIN" ] || return 1
+    DISCOVER_RAW=$($PIDOF_BIN nfqws2 2>/dev/null) && DISCOVER_RC=0 || DISCOVER_RC=$?
+    case "$DISCOVER_RC:$DISCOVER_RAW" in
+        0:?*) ;;
+        1:) return 0 ;;
+        *) return 1 ;;
+    esac
+    set -- $DISCOVER_RAW
+    for DISCOVER_ONE in "$@"; do
+        is_uint "$DISCOVER_ONE" || return 1
+        pid_has_nfqws_identity "$DISCOVER_ONE" || return 1
+        DISCOVER_NFQWS_COUNT=$((DISCOVER_NFQWS_COUNT + 1))
+        DISCOVER_NFQWS_PID=$DISCOVER_ONE
+    done
+    return 0
+}
+
+wait_pid_stopped() {
+    WPS_PID=$1
+    WPS_COUNT=0
+    while pid_has_nfqws_identity "$WPS_PID"; do
+        [ "$WPS_COUNT" -lt 15 ] || return 1
+        sleep 1
+        WPS_COUNT=$((WPS_COUNT + 1))
+    done
+    return 0
+}
+
+wait_nfqws_started() {
+    WNS_COUNT=0
+    while :; do
+        if nfqws_is_running && discover_live_nfqws \
+            && [ "$DISCOVER_NFQWS_COUNT" -eq 1 ] \
+            && [ "$NFQWS_RUNNING_PID" = "$DISCOVER_NFQWS_PID" ]; then
+            return 0
+        fi
+        [ "$WNS_COUNT" -lt 15 ] || return 1
+        sleep 1
+        WNS_COUNT=$((WNS_COUNT + 1))
+    done
+}
+
+stat_file_metadata() {
+    read_file_metadata "$1" || return 1
+    SFM_UID=$FILE_UID
+    SFM_GID=$FILE_GID
+    SFM_MODE=$FILE_MODE
+}
+
+install_parent_is_safe() {
+    IPS_DIR=$1
+    [ -d "$IPS_DIR" ] && [ ! -L "$IPS_DIR" ] || return 1
+    # The isolated test prefix may be owned by the invoking developer. On the
+    # real root-run Entware installation, never rename a root file through a
+    # parent directory writable by another uid/group.
+    if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+        read_file_metadata "$IPS_DIR" || return 1
+        [ "$FILE_UID" = 0 ] && is_mode "$FILE_MODE" || return 1
+        case "$FILE_MODE" in
+            *[2367][0-7]|*[0-7][2367]) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+atomic_install_file() {
+    AIF_SOURCE=$1
+    AIF_TARGET=$2
+    AIF_UID=$3
+    AIF_GID=$4
+    AIF_MODE=$5
+    is_uint "$AIF_UID" && is_uint "$AIF_GID" && is_mode "$AIF_MODE" || return 1
+    [ -f "$AIF_SOURCE" ] && [ ! -L "$AIF_SOURCE" ] || return 1
+    file_size_uint "$AIF_SOURCE" || return 1
+    AIF_SIZE=$FILE_SIZE_VALUE
+    [ "$AIF_SIZE" -le "$MAX_TOTAL_MEMBER_BYTES" ] || return 1
+
+    AIF_DIR=$(dirname "$AIF_TARGET")
+    AIF_BASE=${AIF_TARGET##*/}
+    AIF_TEMP=$AIF_DIR/.$AIF_BASE.restore.$$
+    [ ! -L "$AIF_DIR" ] || return 1
+    mkdir -p "$AIF_DIR" || return 1
+    install_parent_is_safe "$AIF_DIR" || return 1
+    if [ -e "$AIF_TARGET" ] || [ -L "$AIF_TARGET" ]; then
+        [ -f "$AIF_TARGET" ] && [ ! -L "$AIF_TARGET" ] || return 1
+    fi
+    [ ! -e "$AIF_TEMP" ] && [ ! -L "$AIF_TEMP" ] || return 1
+    AIF_SPACE_BYTES=$((AIF_SIZE + COPY_SPACE_GUARD_BYTES))
+    if [ "$TRANSACTION_ACTIVE" -eq 1 ] && [ "$WRITES_STARTED" -eq 1 ] \
+        && [ "$ROLLBACK_READY" -eq 1 ] && [ "$ROLLBACK_IN_PROGRESS" -eq 0 ]; then
+        # A later forward write must not consume the scratch space needed to
+        # roll back earlier size-expanding replacements.  Reserve the complete
+        # measured old set plus metadata cushion until the transaction commits.
+        AIF_SPACE_BYTES=$((AIF_SPACE_BYTES + ROLLBACK_TOTAL_BYTES \
+            + SNAPSHOT_STAGE_GUARD_BYTES))
+    fi
+    free_space_for_bytes "$AIF_DIR" "$AIF_SPACE_BYTES" || return 1
+    bounded_copy_exact "$AIF_SOURCE" "$AIF_TEMP" \
+        "$MAX_TOTAL_MEMBER_BYTES" "$AIF_SIZE" || return 1
+    if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+        if ! chown "$AIF_UID:$AIF_GID" "$AIF_TEMP"; then
+            rm -f "$AIF_TEMP" 2>/dev/null || true
+            return 1
+        fi
+    fi
+    if ! chmod "$AIF_MODE" "$AIF_TEMP"; then
+        rm -f "$AIF_TEMP" 2>/dev/null || true
+        return 1
+    fi
+    # Recheck immediately before the rename. A previously writable list
+    # directory could otherwise be raced after rollback capture: portable
+    # mv treats a symlink-to-directory (or a directory) as a destination
+    # directory, moves the temporary file inside it, and reports success.
+    if ! install_parent_is_safe "$AIF_DIR"; then
+        rm -f "$AIF_TEMP" 2>/dev/null || true
+        return 1
+    fi
+    if [ -e "$AIF_TARGET" ] || [ -L "$AIF_TARGET" ]; then
+        if [ ! -f "$AIF_TARGET" ] || [ -L "$AIF_TARGET" ]; then
+            rm -f "$AIF_TEMP" 2>/dev/null || true
+            return 1
+        fi
+    fi
+    if ! mv -f "$AIF_TEMP" "$AIF_TARGET"; then
+        rm -f "$AIF_TEMP" 2>/dev/null || true
+        return 1
+    fi
+    [ -f "$AIF_TARGET" ] && [ ! -L "$AIF_TARGET" ] || return 1
+    return 0
+}
+
+acquire_lock() {
+    [ -x "$FLOCK_BIN" ] || return 1
+    mkdir -p "$(dirname "$LOCK_FILE")" || return 1
+    [ ! -L "$LOCK_FILE" ] || return 1
+    exec 7>>"$LOCK_FILE" || return 1
+    "$FLOCK_BIN" -n 7 >/dev/null 2>&1 || {
+        exec 7>&-
+        return 1
+    }
+    { read_file_metadata "$LOCK_FILE" && [ "$FILE_MODE" = 600 ]; } \
+        || chmod 600 "$LOCK_FILE" 2>/dev/null || {
+            "$FLOCK_BIN" -u 7 >/dev/null 2>&1 || true; exec 7>&-; return 1;
+        }
+    LOCK_HELD=1
+}
+
+release_lock() {
+    [ "$LOCK_HELD" -eq 1 ] || return 0
+    "$FLOCK_BIN" -u 7 >/dev/null 2>&1 && RELEASE_RESULT=0 || RELEASE_RESULT=$?
+    exec 7>&-
+    LOCK_HELD=0
+    return "$RELEASE_RESULT"
+}
+
+acquire_watchdog_run_lock() {
+    [ "$WATCHDOG_RUN_LOCK_HELD" -eq 0 ] || return 0
+    [ -x "$FLOCK_BIN" ] || return 1
+    mkdir -p "$(dirname "$WATCHDOG_RUN_LOCK_FILE")" || return 1
+    [ ! -L "$WATCHDOG_RUN_LOCK_FILE" ] || return 1
+    exec 9>>"$WATCHDOG_RUN_LOCK_FILE" || return 1
+    "$FLOCK_BIN" -n 9 >/dev/null 2>&1 || {
+        exec 9>&-
+        return 1
+    }
+    chmod 600 "$WATCHDOG_RUN_LOCK_FILE" 2>/dev/null || {
+        "$FLOCK_BIN" -u 9 >/dev/null 2>&1 || true
+        exec 9>&-
+        return 1
+    }
+    WATCHDOG_RUN_LOCK_HELD=1
+}
+
+release_watchdog_run_lock() {
+    [ "$WATCHDOG_RUN_LOCK_HELD" -eq 1 ] || return 0
+    "$FLOCK_BIN" -u 9 >/dev/null 2>&1 && RELEASE_RESULT=0 || RELEASE_RESULT=$?
+    exec 9>&-
+    WATCHDOG_RUN_LOCK_HELD=0
+    return "$RELEASE_RESULT"
+}
+
+run_service_unlocked() {
+    (
+        exec 7>&- 9>&-
+        exec "$@"
+    ) &
+    ACTIVE_CHILD_PID=$!
+    while :; do
+        wait "$ACTIVE_CHILD_PID" 2>/dev/null \
+            && SERVICE_RESULT=0 || SERVICE_RESULT=$?
+        if [ "$SERVICE_RESULT" -ge 128 ] \
+            && kill -0 "$ACTIVE_CHILD_PID" 2>/dev/null; then
+            continue
+        fi
+        break
+    done
+    ACTIVE_CHILD_PID=
+    return "$SERVICE_RESULT"
+}
+
+request_abort() {
+    SIGNAL_REQUESTED=1
+    REQUESTED_EXIT_CODE=$1
+}
+
+configured_service_ids() {
+    CSI_CONF=$1
+    if is_uint "${RECOVERY_SERVICE_UID:-}" && is_uint "${RECOVERY_SERVICE_GID:-}"; then
+        SERVICE_UID=$RECOVERY_SERVICE_UID
+        SERVICE_GID=$RECOVERY_SERVICE_GID
+        return 0
+    fi
+    CSI_USER=$(awk -F= '
+        /^[[:space:]]*USER[[:space:]]*=/ {
+            value=substr($0, index($0, "=") + 1)
+            gsub(/^[[:space:]"'"'"']+|[[:space:]"'"'"'\r]+$/, "", value)
+            print value
+            exit
+        }
+    ' "$CSI_CONF" 2>/dev/null)
+    case "$CSI_USER" in
+        ''|*[!A-Za-z0-9_.-]*) return 1 ;;
+    esac
+    SERVICE_UID=$(id -u "$CSI_USER" 2>/dev/null) || return 1
+    SERVICE_GID=$(id -g "$CSI_USER" 2>/dev/null) || return 1
+    is_uint "$SERVICE_UID" && is_uint "$SERVICE_GID"
+}
+
+make_work_dir() {
+    [ -z "$WORK_DIR" ] || return 0
+    case "$WORK_ROOT" in
+        "$PREFIX/var/lib/nfqws2-watchdog"/*)
+            ensure_private_dir "$PREFIX/var/lib/nfqws2-watchdog" || return 1
+            ;;
+    esac
+    ensure_private_dir "$WORK_ROOT" || return 1
+    WORK_DIR=$WORK_ROOT/nfqws2-recovery.$$
+    [ ! -e "$WORK_DIR" ] && [ ! -L "$WORK_DIR" ] || return 1
+    mkdir "$WORK_DIR" || return 1
+    WORK_DIR_OWNED=1
+    ensure_private_dir "$WORK_DIR" || return 1
+}
+
+capture_one_path() {
+    COP_ID=$1
+    COP_PATH=$2
+    COP_STATE_DIR=$WORK_DIR/rollback/state
+    COP_DATA_DIR=$WORK_DIR/rollback/data
+    [ ! -L "$COP_PATH" ] || return 1
+    if [ -e "$COP_PATH" ]; then
+        [ -f "$COP_PATH" ] || return 1
+        stat_file_metadata "$COP_PATH" || return 1
+        file_size_uint "$COP_PATH" || return 1
+        COP_SIZE=$FILE_SIZE_VALUE
+        case "$COP_ID" in
+            nfqws-conf) COP_LIMIT=$MAX_CONFIG_BYTES ;;
+            *-list) COP_LIMIT=$MAX_LIST_BYTES ;;
+            watchdog-conf) COP_LIMIT=$MAX_SMALL_BYTES ;;
+            *) return 1 ;;
+        esac
+        [ "$COP_SIZE" -le "$COP_LIMIT" ] || return 1
+        ROLLBACK_TOTAL_BYTES=$((ROLLBACK_TOTAL_BYTES + COP_SIZE))
+        [ "$ROLLBACK_TOTAL_BYTES" -le "$MAX_TOTAL_MEMBER_BYTES" ] || return 1
+        free_space_for_bytes "$WORK_ROOT" "$((COP_SIZE + 65536))" || return 1
+        bounded_copy_exact "$COP_PATH" "$COP_DATA_DIR/$COP_ID" \
+            "$COP_LIMIT" "$COP_SIZE" || return 1
+        printf 'present %s %s %s\n' "$SFM_UID" "$SFM_GID" "$SFM_MODE" \
+            > "$COP_STATE_DIR/$COP_ID" || return 1
+    else
+        printf '%s\n' absent > "$COP_STATE_DIR/$COP_ID" || return 1
+    fi
+    chmod 600 "$COP_STATE_DIR/$COP_ID" 2>/dev/null || true
+}
+
+capture_lists_dir_state() {
+    CLD_PATH=$NFQWS_DIR/lists
+    CLD_STATE=$WORK_DIR/rollback/state/lists-dir
+    [ ! -L "$CLD_PATH" ] || return 1
+    if [ -e "$CLD_PATH" ]; then
+        [ -d "$CLD_PATH" ] || return 1
+        stat_file_metadata "$CLD_PATH" || return 1
+        printf 'present %s %s %s\n' "$SFM_UID" "$SFM_GID" "$SFM_MODE" \
+            > "$CLD_STATE" || return 1
+    else
+        printf '%s\n' absent > "$CLD_STATE" || return 1
+    fi
+    chmod 600 "$CLD_STATE" 2>/dev/null || return 1
+}
+
+capture_nfqws_dir_state() {
+    CND_PATH=$NFQWS_DIR
+    CND_STATE=$WORK_DIR/rollback/state/nfqws-dir
+    [ ! -L "$CND_PATH" ] || return 1
+    if [ -e "$CND_PATH" ]; then
+        [ -d "$CND_PATH" ] || return 1
+        stat_file_metadata "$CND_PATH" || return 1
+        printf 'present %s %s %s\n' "$SFM_UID" "$SFM_GID" "$SFM_MODE" \
+            > "$CND_STATE" || return 1
+    else
+        printf '%s\n' absent > "$CND_STATE" || return 1
+    fi
+    chmod 600 "$CND_STATE" 2>/dev/null || return 1
+}
+
+capture_rollback_state() {
+    # Each rollback file is measured and space-checked immediately before its
+    # exact bounded copy.  Reserving the aggregate maximum here made even tiny
+    # real configurations require tens of MiB that were never written.
+    free_space_for_bytes "$WORK_ROOT" "$SNAPSHOT_STAGE_GUARD_BYTES" || return 1
+    mkdir -p "$WORK_DIR/rollback/state" "$WORK_DIR/rollback/data" || return 1
+    chmod 700 "$WORK_DIR/rollback" "$WORK_DIR/rollback/state" \
+        "$WORK_DIR/rollback/data" 2>/dev/null || true
+    ROLLBACK_TOTAL_BYTES=0
+    capture_nfqws_dir_state || return 1
+    capture_lists_dir_state || return 1
+    capture_one_path nfqws-conf "$NFQWS_DIR/nfqws2.conf" || return 1
+    capture_one_path user-list "$NFQWS_DIR/lists/user.list" || return 1
+    capture_one_path auto-list "$NFQWS_DIR/lists/auto.list" || return 1
+    capture_one_path exclude-list "$NFQWS_DIR/lists/exclude.list" || return 1
+    capture_one_path ipset-list "$NFQWS_DIR/lists/ipset.list" || return 1
+    capture_one_path ipset-exclude-list "$NFQWS_DIR/lists/ipset_exclude.list" || return 1
+    capture_one_path watchdog-conf "$WATCHDOG_CONF" || return 1
+    # Rollback copies existing in WORK_DIR are not themselves scratch space.
+    # Keep enough *additional* live headroom to recreate the complete old set
+    # even after several restored files grow before a later failure.
+    free_space_for_bytes "$WORK_ROOT" \
+        "$((ROLLBACK_TOTAL_BYTES + SNAPSHOT_STAGE_GUARD_BYTES))" || return 1
+    ROLLBACK_READY=1
+}
+
+read_saved_state() {
+    RSS_ID=$1
+    RSS_FILE=$WORK_DIR/rollback/state/$RSS_ID
+    [ -f "$RSS_FILE" ] && [ ! -L "$RSS_FILE" ] || return 1
+    RSS_KIND= RSS_UID= RSS_GID= RSS_MODE=
+    IFS=' ' read -r RSS_KIND RSS_UID RSS_GID RSS_MODE < "$RSS_FILE" || true
+    case "$RSS_KIND" in
+        absent) [ -z "$RSS_UID$RSS_GID$RSS_MODE" ] ;;
+        present)
+            is_uint "$RSS_UID" && is_uint "$RSS_GID" && is_mode "$RSS_MODE"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+install_prepared_file() {
+    IPF_SOURCE=$1
+    IPF_TARGET=$2
+    IPF_ID=$3
+    IPF_KIND=$4
+    read_saved_state "$IPF_ID" || return 1
+    case "$IPF_KIND" in
+        config)
+            # Never inherit a damaged/world-writable mode into a successful
+            # trusted restore. Rollback still restores the exact old metadata.
+            IPF_UID=0; IPF_GID=0; IPF_MODE=600
+            ;;
+        list)
+            # nfqws2 drops privileges before it reloads lists and appends to
+            # auto.list. Only that file is writable; policy lists remain private
+            # and read-only even if the packet-processing daemon is compromised.
+            IPF_GID=$SERVICE_GID
+            if [ "$IPF_ID" = auto-list ]; then
+                IPF_UID=$SERVICE_UID; IPF_MODE=600
+            else
+                IPF_UID=0; IPF_MODE=440
+            fi
+            ;;
+        *) return 1 ;;
+    esac
+    atomic_install_file "$IPF_SOURCE" "$IPF_TARGET" \
+        "$IPF_UID" "$IPF_GID" "$IPF_MODE"
+}
+
+normalize_lists_dir() {
+    NLD_DIR=$NFQWS_DIR/lists
+    [ ! -L "$NLD_DIR" ] || return 1
+    install_parent_is_safe "$NFQWS_DIR" || return 1
+    if [ ! -e "$NLD_DIR" ]; then
+        mkdir "$NLD_DIR" || return 1
+    fi
+    [ -d "$NLD_DIR" ] || return 1
+    chmod 700 "$NLD_DIR" || return 1
+    if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+        chown "0:$SERVICE_GID" "$NLD_DIR" || return 1
+    fi
+    chmod 750 "$NLD_DIR" || return 1
+    install_parent_is_safe "$NLD_DIR" || return 1
+    if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+        stat_file_metadata "$NLD_DIR" || return 1
+        [ "$SFM_MODE" = 750 ] || return 1
+        [ "$SFM_UID:$SFM_GID" = "0:$SERVICE_GID" ] || return 1
+    fi
+    return 0
+}
+
+normalize_nfqws_dir() {
+    NND_DIR=$NFQWS_DIR
+    NND_PARENT=$(dirname "$NND_DIR")
+    [ "$NND_DIR" != "$NND_PARENT" ] || return 1
+    [ ! -L "$NND_DIR" ] || return 1
+    install_parent_is_safe "$NND_PARENT" || return 1
+    if [ ! -e "$NND_DIR" ]; then
+        mkdir "$NND_DIR" || return 1
+    fi
+    [ -d "$NND_DIR" ] && [ ! -L "$NND_DIR" ] || return 1
+    chmod 700 "$NND_DIR" || return 1
+    if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+        chown 0:0 "$NND_DIR" || return 1
+    fi
+    chmod 755 "$NND_DIR" || return 1
+    install_parent_is_safe "$NND_DIR" || return 1
+    if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+        stat_file_metadata "$NND_DIR" || return 1
+        [ "$SFM_MODE" = 755 ] || return 1
+        [ "$SFM_UID:$SFM_GID" = 0:0 ] || return 1
+    fi
+    return 0
+}
+
+remove_restored_absence() {
+    RRA_TARGET=$1
+    if [ -e "$RRA_TARGET" ] || [ -L "$RRA_TARGET" ]; then
+        [ -f "$RRA_TARGET" ] || [ -L "$RRA_TARGET" ] || return 1
+        rm -f "$RRA_TARGET" || return 1
+    fi
+    [ ! -e "$RRA_TARGET" ] && [ ! -L "$RRA_TARGET" ]
+}
+
+restore_one_path() {
+    ROP_ID=$1
+    ROP_TARGET=$2
+    read_saved_state "$ROP_ID" || return 1
+    if [ "$RSS_KIND" = present ]; then
+        atomic_install_file "$WORK_DIR/rollback/data/$ROP_ID" "$ROP_TARGET" \
+            "$RSS_UID" "$RSS_GID" "$RSS_MODE"
+    else
+        ROP_PARENT=$(dirname "$ROP_TARGET")
+        install_parent_is_safe "$ROP_PARENT" || return 1
+        remove_restored_absence "$ROP_TARGET"
+    fi
+}
+
+restore_lists_dir_state() {
+    read_saved_state lists-dir || return 1
+    RLD_TARGET=$NFQWS_DIR/lists
+    if [ "$RSS_KIND" = present ]; then
+        [ -d "$RLD_TARGET" ] && [ ! -L "$RLD_TARGET" ] || return 1
+        chmod 700 "$RLD_TARGET" || return 1
+        if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+            chown "$RSS_UID:$RSS_GID" "$RLD_TARGET" || return 1
+        fi
+        chmod "$RSS_MODE" "$RLD_TARGET"
+    else
+        if [ -e "$RLD_TARGET" ] || [ -L "$RLD_TARGET" ]; then
+            [ -d "$RLD_TARGET" ] && [ ! -L "$RLD_TARGET" ] || return 1
+            rmdir "$RLD_TARGET" || return 1
+        fi
+        [ ! -e "$RLD_TARGET" ] && [ ! -L "$RLD_TARGET" ]
+    fi
+}
+
+restore_nfqws_dir_state() {
+    read_saved_state nfqws-dir || return 1
+    RND_TARGET=$NFQWS_DIR
+    if [ "$RSS_KIND" = present ]; then
+        [ -d "$RND_TARGET" ] && [ ! -L "$RND_TARGET" ] || return 1
+        chmod 700 "$RND_TARGET" || return 1
+        if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+            chown "$RSS_UID:$RSS_GID" "$RND_TARGET" || return 1
+        fi
+        chmod "$RSS_MODE" "$RND_TARGET"
+    else
+        if [ -e "$RND_TARGET" ] || [ -L "$RND_TARGET" ]; then
+            [ -d "$RND_TARGET" ] && [ ! -L "$RND_TARGET" ] || return 1
+            rmdir "$RND_TARGET" || return 1
+        fi
+        [ ! -e "$RND_TARGET" ] && [ ! -L "$RND_TARGET" ]
+    fi
+}
+
+stop_live_nfqws() {
+    discover_live_nfqws || return 1
+    [ "$DISCOVER_NFQWS_COUNT" -le 1 ] || return 1
+    [ "$DISCOVER_NFQWS_COUNT" -eq 1 ] || return 0
+    SLN_PID=$DISCOVER_NFQWS_PID
+    if is_uint "$NFQWS_ORIGINAL_PID" && [ "$WRITES_STARTED" -eq 0 ]; then
+        [ "$SLN_PID" = "$NFQWS_ORIGINAL_PID" ] || return 1
+        [ "$(proc_start_token "$SLN_PID" 2>/dev/null || true)" = "$NFQWS_ORIGINAL_START" ] \
+            || return 1
+    fi
+    [ -x "$NFQWS_SERVICE" ] || return 1
+    SLN_PIDFILE_MATCH=0
+    if [ -e "$NFQWS_PID_FILE" ] || [ -L "$NFQWS_PID_FILE" ]; then
+        [ -f "$NFQWS_PID_FILE" ] && [ ! -L "$NFQWS_PID_FILE" ] \
+            && [ -r "$NFQWS_PID_FILE" ] || return 1
+        SLN_PIDFILE_VALUE=
+        IFS= read -r SLN_PIDFILE_VALUE < "$NFQWS_PID_FILE" || true
+        is_uint "$SLN_PIDFILE_VALUE" \
+            && [ "$SLN_PIDFILE_VALUE" = "$SLN_PID" ] \
+            && pid_has_nfqws_identity "$SLN_PIDFILE_VALUE" || return 1
+        SLN_PIDFILE_MATCH=1
+        run_service_unlocked "$NFQWS_SERVICE" stop >/dev/null 2>&1 || true
+    fi
+    # S51 sources nfqws2.conf before dispatch. A missing or syntactically
+    # damaged config can prevent its stop case from signalling the daemon.
+    if pid_has_nfqws_identity "$SLN_PID"; then
+        kill -15 "$SLN_PID" 2>/dev/null || return 1
+    fi
+    wait_pid_stopped "$SLN_PID" || return 1
+    discover_live_nfqws || return 1
+    [ "$DISCOVER_NFQWS_COUNT" -eq 0 ] || return 1
+    SLN_SAVED=
+    if [ -r "$NFQWS_PID_FILE" ]; then
+        IFS= read -r SLN_SAVED < "$NFQWS_PID_FILE" || true
+    fi
+    if [ "$SLN_SAVED" = "$SLN_PID" ] \
+        && ! pid_has_nfqws_identity "$SLN_PID"; then
+        rm -f "$NFQWS_PID_FILE" 2>/dev/null || return 1
+    fi
+    return 0
+}
+
+restore_previous_service_state() {
+    [ "$NFQWS_STATE_CAPTURED" -eq 1 ] || return 1
+    if [ "$NFQWS_WAS_RUNNING" -eq 1 ]; then
+        discover_live_nfqws || return 1
+        if [ "$DISCOVER_NFQWS_COUNT" -eq 0 ]; then
+            [ -x "$NFQWS_SERVICE" ] || return 1
+            run_service_unlocked "$NFQWS_SERVICE" start >/dev/null 2>&1 || return 1
+            wait_nfqws_started || return 1
+        elif [ "$WRITES_STARTED" -eq 0 ] \
+            && [ "$DISCOVER_NFQWS_COUNT" -eq 1 ] \
+            && [ "$DISCOVER_NFQWS_PID" = "$NFQWS_ORIGINAL_PID" ] \
+            && [ "$(proc_start_token "$DISCOVER_NFQWS_PID" 2>/dev/null || true)" = "$NFQWS_ORIGINAL_START" ]; then
+            : # A pre-write failure left the exact original process untouched.
+        else
+            return 1
+        fi
+    else
+        discover_live_nfqws || return 1
+        [ "$DISCOVER_NFQWS_COUNT" -eq 0 ] || return 1
+    fi
+    # Keep manual `watchdog once` excluded through the complete nfqws state
+    # transition. S52 itself needs this lock, so release immediately before it.
+    release_watchdog_run_lock || return 1
+    if [ "$WATCHDOG_WAS_RUNNING" -eq 1 ] && [ "$WATCHDOG_STOPPED_BY_US" -eq 1 ]; then
+        [ -x "$WATCHDOG_SERVICE" ] || return 1
+        if ! run_service_unlocked "$WATCHDOG_SERVICE" start >/dev/null 2>&1; then
+            run_service_unlocked "$WATCHDOG_SERVICE" stop >/dev/null 2>&1 || true
+            return 1
+        fi
+        if ! run_service_unlocked "$WATCHDOG_SERVICE" daemon-status >/dev/null 2>&1; then
+            run_service_unlocked "$WATCHDOG_SERVICE" stop >/dev/null 2>&1 || true
+            return 1
+        fi
+        WATCHDOG_STOPPED_BY_US=0
+    fi
+    return 0
+}
+
+rollback_restore() {
+    [ "$ROLLBACK_READY" -eq 1 ] && [ "$NFQWS_STATE_CAPTURED" -eq 1 ] || return 1
+    ROLLBACK_IN_PROGRESS=1
+    RB_OK=1
+    if ! acquire_watchdog_run_lock; then
+        PRESERVE_WORK_DIR=1
+        printf 'restore=fatal reason=rollback-lock-busy work=%s\n' "$WORK_DIR" >&2
+        return 1
+    fi
+    stop_live_nfqws || RB_OK=0
+    if [ "$RB_OK" -ne 1 ]; then
+        PRESERVE_WORK_DIR=1
+        printf 'restore=fatal reason=rollback-could-not-quiesce work=%s\n' \
+            "$WORK_DIR" >&2
+        return 1
+    fi
+
+    # Keep both parents root-controlled while rollback performs atomic renames.
+    # Their exact pre-restore metadata is restored only after every child path.
+    RB_NFQWS_PARENTS_OK=1
+    normalize_nfqws_dir || RB_NFQWS_PARENTS_OK=0
+    if [ "$RB_NFQWS_PARENTS_OK" -eq 1 ]; then
+        normalize_lists_dir || RB_NFQWS_PARENTS_OK=0
+    fi
+    if [ "$RB_NFQWS_PARENTS_OK" -eq 1 ]; then
+        restore_one_path nfqws-conf "$NFQWS_DIR/nfqws2.conf" || RB_OK=0
+        restore_one_path user-list "$NFQWS_DIR/lists/user.list" || RB_OK=0
+        restore_one_path auto-list "$NFQWS_DIR/lists/auto.list" || RB_OK=0
+        restore_one_path exclude-list "$NFQWS_DIR/lists/exclude.list" || RB_OK=0
+        restore_one_path ipset-list "$NFQWS_DIR/lists/ipset.list" || RB_OK=0
+        restore_one_path ipset-exclude-list "$NFQWS_DIR/lists/ipset_exclude.list" || RB_OK=0
+    else
+        RB_OK=0
+    fi
+    restore_one_path watchdog-conf "$WATCHDOG_CONF" || RB_OK=0
+    if [ "$RB_OK" -eq 1 ]; then
+        restore_lists_dir_state || RB_OK=0
+    fi
+    if [ "$RB_OK" -eq 1 ]; then
+        restore_nfqws_dir_state || RB_OK=0
+    fi
+
+    if [ "$RB_OK" -ne 1 ]; then
+        PRESERVE_WORK_DIR=1
+        printf 'restore=fatal reason=rollback-incomplete services=stopped work=%s\n' \
+            "$WORK_DIR" >&2
+        return 1
+    fi
+    if ! restore_previous_service_state; then
+        PRESERVE_WORK_DIR=1
+        printf 'restore=fatal reason=rollback-service-state services=stopped work=%s\n' \
+            "$WORK_DIR" >&2
+        [ ! -x "$WATCHDOG_SERVICE" ] \
+            || run_service_unlocked "$WATCHDOG_SERVICE" stop >/dev/null 2>&1 || true
+        stop_live_nfqws || true
+        return 1
+    fi
+    return 0
+}
+
+cleanup() {
+    [ "$CLEANUP_RUNNING" -eq 0 ] || return 0
+    CLEANUP_RUNNING=1
+    if is_uint "$STREAM_WRITER_PID"; then
+        kill "$STREAM_WRITER_PID" 2>/dev/null || true
+        wait "$STREAM_WRITER_PID" 2>/dev/null || true
+        STREAM_WRITER_PID=
+    fi
+    if [ -n "$STREAM_PIPE" ]; then
+        rm -f "$STREAM_PIPE" 2>/dev/null || true
+        STREAM_PIPE=
+    fi
+    if [ "$TRANSACTION_ACTIVE" -eq 1 ]; then
+        if [ "$WRITES_STARTED" -eq 1 ]; then
+            rollback_restore || true
+        else
+            restore_previous_service_state || {
+                PRESERVE_WORK_DIR=1
+                printf 'restore=fatal reason=service-state services=stopped work=%s\n' \
+                    "$WORK_DIR" >&2
+            }
+        fi
+        TRANSACTION_ACTIVE=0
+    elif [ "$WATCHDOG_STOPPED_BY_US" -eq 1 ]; then
+        release_watchdog_run_lock || true
+        if [ -x "$WATCHDOG_SERVICE" ]; then
+            run_service_unlocked "$WATCHDOG_SERVICE" start >/dev/null 2>&1 \
+                && WATCHDOG_STOPPED_BY_US=0 || {
+                    PRESERVE_WORK_DIR=1
+                    printf 'restore=fatal reason=watchdog-restart work=%s\n' \
+                        "$WORK_DIR" >&2
+                }
+        fi
+    fi
+    release_watchdog_run_lock || true
+    if [ "$WORK_DIR_OWNED" -eq 1 ] && [ -n "$WORK_DIR" ] \
+        && [ "$PRESERVE_WORK_DIR" -eq 0 ]; then
+        case "$WORK_DIR" in
+            "$WORK_ROOT"/nfqws2-recovery.*) rm -rf "$WORK_DIR" 2>/dev/null || true ;;
+        esac
+        WORK_DIR_OWNED=0
+    fi
+    release_lock || true
+}
+trap 'cleanup' 0
+trap 'request_abort 129' 1
+trap 'request_abort 130' 2
+trap 'request_abort 143' 15
+
+safe_version() {
+    SV_PACKAGE=$1
+    SV_VERSION=unknown
+    SV_OUTPUT=$WORK_DIR/version.$$
+    rm -f "$SV_OUTPUT" 2>/dev/null || true
+    if [ -x "$OPKG_BIN" ] \
+        && run_service_unlocked "$OPKG_BIN" list-installed "$SV_PACKAGE" \
+            > "$SV_OUTPUT" 2>/dev/null; then
+        SV_VERSION=$(awk -v wanted="$SV_PACKAGE" \
+            '$1 == wanted && $2 == "-" && NF >= 3 { print $3; exit }' \
+            "$SV_OUTPUT" 2>/dev/null)
+    fi
+    rm -f "$SV_OUTPUT" 2>/dev/null || true
+    case "$SV_VERSION" in
+        ''|*[!A-Za-z0-9._+~-]*) SV_VERSION=unknown ;;
+    esac
+    printf '%s\n' "$SV_VERSION"
+}
+
+plan_snapshot_source() {
+    PSS_SOURCE=$1
+    PSS_LIMIT=$2
+    PSS_REQUIRED=$3
+    PSS_PRESENT=0
+    PSS_SIZE=0
+    [ ! -L "$PSS_SOURCE" ] || return 1
+    if [ -e "$PSS_SOURCE" ]; then
+        [ -f "$PSS_SOURCE" ] || return 1
+        file_size_uint "$PSS_SOURCE" || return 1
+        [ "$FILE_SIZE_VALUE" -le "$PSS_LIMIT" ] || return 1
+        PSS_PRESENT=1
+        PSS_SIZE=$FILE_SIZE_VALUE
+        return 0
+    fi
+    [ "$PSS_REQUIRED" -eq 0 ]
+}
+
+copy_config_files() {
+    CCF_DEST=$1
+    plan_snapshot_source "$NFQWS_DIR/nfqws2.conf" "$MAX_CONFIG_BYTES" 1 || return 1
+    CCF_CONFIG_SIZE=$PSS_SIZE
+    CCF_TOTAL=$CCF_CONFIG_SIZE
+    for CCF_NAME in user.list auto.list exclude.list ipset.list ipset_exclude.list; do
+        CCF_SOURCE=$NFQWS_DIR/lists/$CCF_NAME
+        plan_snapshot_source "$CCF_SOURCE" "$MAX_LIST_BYTES" 0 || return 1
+        eval "CCF_${CCF_NAME%%.*}_PRESENT=\$PSS_PRESENT"
+        eval "CCF_${CCF_NAME%%.*}_SIZE=\$PSS_SIZE"
+        CCF_TOTAL=$((CCF_TOTAL + PSS_SIZE))
+    done
+    plan_snapshot_source "$WATCHDOG_CONF" "$MAX_SMALL_BYTES" 0 || return 1
+    CCF_WATCHDOG_PRESENT=$PSS_PRESENT
+    CCF_WATCHDOG_SIZE=$PSS_SIZE
+    CCF_TOTAL=$((CCF_TOTAL + PSS_SIZE))
+    [ "$CCF_TOTAL" -le "$MAX_TOTAL_MEMBER_BYTES" ] || return 1
+    free_space_for_bytes "$WORK_ROOT" \
+        "$((CCF_TOTAL + SNAPSHOT_STAGE_GUARD_BYTES))" || return 1
+
+    mkdir -p "$CCF_DEST/nfqws2/lists" || return 1
+    chmod 700 "$CCF_DEST/nfqws2" "$CCF_DEST/nfqws2/lists" 2>/dev/null || return 1
+    bounded_copy_exact "$NFQWS_DIR/nfqws2.conf" \
+        "$CCF_DEST/nfqws2/nfqws2.conf" "$MAX_CONFIG_BYTES" "$CCF_CONFIG_SIZE" \
+        || return 1
+    for CCF_NAME in user.list auto.list exclude.list ipset.list ipset_exclude.list; do
+        CCF_SOURCE=$NFQWS_DIR/lists/$CCF_NAME
+        eval "CCF_PRESENT=\$CCF_${CCF_NAME%%.*}_PRESENT"
+        eval "CCF_SIZE=\$CCF_${CCF_NAME%%.*}_SIZE"
+        [ "$CCF_PRESENT" -eq 0 ] || bounded_copy_exact "$CCF_SOURCE" \
+            "$CCF_DEST/nfqws2/lists/$CCF_NAME" "$MAX_LIST_BYTES" "$CCF_SIZE" \
+            || return 1
+    done
+    if [ "$CCF_WATCHDOG_PRESENT" -eq 1 ]; then
+        mkdir -p "$CCF_DEST/watchdog" || return 1
+        chmod 700 "$CCF_DEST/watchdog" 2>/dev/null || return 1
+        bounded_copy_exact "$WATCHDOG_CONF" \
+            "$CCF_DEST/watchdog/nfqws2-watchdog.conf" "$MAX_SMALL_BYTES" \
+            "$CCF_WATCHDOG_SIZE" || return 1
+    fi
+    return 0
+}
+
+snapshot_stage_is_bounded() {
+    SSB_STAGE=$1
+    file_size_at_most "$SSB_STAGE/manifest.txt" "$MAX_SMALL_BYTES" || return 1
+    file_size_at_most "$SSB_STAGE/nfqws2/nfqws2.conf" "$MAX_CONFIG_BYTES" || return 1
+    SSB_TOTAL=0
+    for SSB_FILE in "$SSB_STAGE/manifest.txt" "$SSB_STAGE/nfqws2/nfqws2.conf" \
+        "$SSB_STAGE/nfqws2/lists"/*.list "$SSB_STAGE/watchdog/nfqws2-watchdog.conf"; do
+        [ -f "$SSB_FILE" ] || continue
+        case "$SSB_FILE" in
+            *.list) file_size_at_most "$SSB_FILE" "$MAX_LIST_BYTES" || return 1 ;;
+            */nfqws2-watchdog.conf) file_size_at_most "$SSB_FILE" "$MAX_SMALL_BYTES" || return 1 ;;
+        esac
+        SSB_SIZE=$(wc -c < "$SSB_FILE" 2>/dev/null) || return 1
+        is_uint "$SSB_SIZE" || return 1
+        SSB_TOTAL=$((SSB_TOTAL + SSB_SIZE))
+        [ "$SSB_TOTAL" -le "$MAX_TOTAL_MEMBER_BYTES" ] || return 1
+    done
+    return 0
+}
+
+create_snapshot() {
+    CS_OUTPUT=${1:-}
+    [ -f "$NFQWS_DIR/nfqws2.conf" ] && [ ! -L "$NFQWS_DIR/nfqws2.conf" ] || {
+        printf '%s\n' 'error=nfqws2-config-missing'
+        return 1
+    }
+    make_work_dir || return 1
+    # The old preflight summed every maximum (members + tar + gzip), requiring
+    # roughly 74 MiB even when the real configuration was only a few KiB.  The
+    # source copy below is measured exactly; tar/gzip writes are independently
+    # bounded by both their security caps and live free-space headroom.
+    free_space_for_bytes "$WORK_ROOT" "$SNAPSHOT_STAGE_GUARD_BYTES" \
+        || { printf '%s\n' 'error=insufficient-work-space'; return 1; }
+    CS_STAGE=$WORK_DIR/snapshot-stage
+    [ ! -e "$CS_STAGE" ] && [ ! -L "$CS_STAGE" ] || return 1
+    mkdir "$CS_STAGE" || return 1
+    copy_config_files "$CS_STAGE" || return 1
+    CS_CREATED=$(date '+%Y%m%d-%H%M%S' 2>/dev/null) || CS_CREATED=unknown-time
+    {
+        printf 'schema=1\ncreated=%s\n' "$CS_CREATED"
+        printf 'nfqws2_version=%s\n' "$(safe_version nfqws2-keenetic)"
+        printf 'watchdog_version=%s\n' "$(safe_version nfqws2-watchdog)"
+        printf 'scope=nfqws2-config-only\n'
+    } > "$CS_STAGE/manifest.txt" || return 1
+    chmod 600 "$CS_STAGE/manifest.txt" 2>/dev/null || true
+    snapshot_stage_is_bounded "$CS_STAGE" || {
+        printf '%s\n' 'error=snapshot-content-too-large'
+        return 1
+    }
+    ensure_private_dir "$BACKUP_DIR" || return 1
+    [ -n "$CS_OUTPUT" ] || CS_OUTPUT=$BACKUP_DIR/nfqws2-recovery-$CS_CREATED-$$.tar.gz
+    case "$CS_OUTPUT" in /*) ;; *) printf '%s\n' 'error=output-must-be-absolute'; return 1 ;; esac
+    [ "$(dirname "$CS_OUTPUT")" = "$BACKUP_DIR" ] || {
+        printf 'error=output-must-be-in-backup-dir path=%s\n' "$BACKUP_DIR"; return 1;
+    }
+    [ ! -e "$CS_OUTPUT" ] && [ ! -L "$CS_OUTPUT" ] \
+        && [ ! -e "$CS_OUTPUT.sha256" ] && [ ! -L "$CS_OUTPUT.sha256" ] || return 1
+    CS_TAR=$WORK_DIR/snapshot-output.tar
+    CS_TEMP=$WORK_DIR/snapshot-output.tar.gz
+    if ! bounded_stream tar-create "$CS_STAGE" '' "$CS_TAR" "$MAX_TAR_BYTES"; then
+        if [ "$BOUNDED_STREAM_ERROR" = insufficient-space ]; then
+            printf '%s\n' 'error=insufficient-work-space'
+        else
+            printf '%s\n' 'error=snapshot-tar-failed-or-too-large'
+        fi
+        return 1
+    fi
+    if ! bounded_stream gzip "$CS_TAR" '' "$CS_TEMP" "$MAX_ARCHIVE_BYTES"; then
+        if [ "$BOUNDED_STREAM_ERROR" = insufficient-space ]; then
+            printf '%s\n' 'error=insufficient-work-space'
+        else
+            printf '%s\n' 'error=snapshot-archive-failed-or-too-large'
+        fi
+        return 1
+    fi
+    rm -f "$CS_TAR" 2>/dev/null || return 1
+    chmod 600 "$CS_TEMP" 2>/dev/null || return 1
+    CS_HASH_PROBE=$WORK_DIR/snapshot-hash-probe.$$
+    compute_sha256 "$CS_TEMP" "$CS_HASH_PROBE" || {
+        printf '%s\n' 'error=sha256-unavailable'
+        return 1
+    }
+    CS_HASH=$WORK_DIR/snapshot-output.sha256
+    CS_BASE=${CS_OUTPUT##*/}
+    printf '%s  %s\n' "$SHA256_VALUE" "$CS_BASE" > "$CS_HASH" || return 1
+    chmod 600 "$CS_HASH" 2>/dev/null || return 1
+    if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+        chown 0:0 "$CS_TEMP" "$CS_HASH" 2>/dev/null || return 1
+    fi
+    mv "$CS_TEMP" "$CS_OUTPUT" || return 1
+    if ! mv "$CS_HASH" "$CS_OUTPUT.sha256"; then
+        rm -f "$CS_OUTPUT" 2>/dev/null || true
+        return 1
+    fi
+    [ -f "$CS_OUTPUT" ] && [ ! -L "$CS_OUTPUT" ] \
+        && [ -f "$CS_OUTPUT.sha256" ] && [ ! -L "$CS_OUTPUT.sha256" ] || return 1
+    rm -rf "$CS_STAGE" 2>/dev/null || true
+    LAST_SNAPSHOT=$CS_OUTPUT
+    printf 'snapshot=%s checksum=%s.sha256\n' "$CS_OUTPUT" "$CS_OUTPUT"
+}
+
+bounded_stream() {
+    BS_MODE=$1; BS_INPUT=$2; BS_MEMBER=$3; BS_TARGET=$4; BS_LIMIT=$5
+    is_uint "$BS_LIMIT" || return 1
+    BOUNDED_STREAM_ERROR=
+    BS_PARENT=$(dirname "$BS_TARGET")
+    [ -d "$BS_PARENT" ] && [ ! -L "$BS_PARENT" ] || {
+        BOUNDED_STREAM_ERROR=unsafe-target
+        return 1
+    }
+    [ ! -e "$BS_TARGET" ] && [ ! -L "$BS_TARGET" ] || {
+        BOUNDED_STREAM_ERROR=target-exists
+        return 1
+    }
+    if ! bounded_space_limit "$BS_PARENT" "$BS_LIMIT"; then
+        BOUNDED_STREAM_ERROR=insufficient-space
+        return 1
+    fi
+    BS_EFFECTIVE_LIMIT=$BOUNDED_SPACE_LIMIT
+    BS_WAS_CLAMPED=$BOUNDED_SPACE_CLAMPED
+    BS_BLOCKS=$((BS_EFFECTIVE_LIMIT / 4096 + 1))
+    STREAM_PIPE=$WORK_DIR/bounded-stream.$$
+    [ ! -e "$STREAM_PIPE" ] && [ ! -L "$STREAM_PIPE" ] || return 1
+    busybox_applet mkfifo "$STREAM_PIPE" || return 1
+    (
+        # The streaming child must not prolong either recovery lock if its tar
+        # or gzip process outlives an interrupted parent.
+        exec 7>&- 9>&-
+        case "$BS_MODE" in
+            tar-create)
+                LC_ALL=C; export LC_ALL
+                exec_busybox_applet tar -cf - -C "$BS_INPUT" .
+                ;;
+            gzip)
+                if [ -x "$PREFIX/bin/busybox" ]; then
+                    exec "$PREFIX/bin/busybox" gzip -c "$BS_INPUT"
+                else
+                    exec gzip -c "$BS_INPUT"
+                fi
+                ;;
+            gunzip)
+                if [ -x "$PREFIX/bin/busybox" ]; then
+                    exec "$PREFIX/bin/busybox" gzip -dc "$BS_INPUT"
+                else
+                    exec gzip -dc "$BS_INPUT"
+                fi
+                ;;
+            list)
+                LC_ALL=C; export LC_ALL
+                exec_busybox_applet tar -tf "$BS_INPUT"
+                ;;
+            types)
+                LC_ALL=C; export LC_ALL
+                exec_busybox_applet tar -tvf "$BS_INPUT"
+                ;;
+            type-member)
+                LC_ALL=C; export LC_ALL
+                exec_busybox_applet tar -tvf "$BS_INPUT" "$BS_MEMBER"
+                ;;
+            extract)
+                LC_ALL=C; export LC_ALL
+                exec_busybox_applet tar -xOf "$BS_INPUT" "$BS_MEMBER"
+                ;;
+            *) exit 2 ;;
+        esac
+    ) > "$STREAM_PIPE" 2>/dev/null &
+    STREAM_WRITER_PID=$!
+    busybox_applet dd if="$STREAM_PIPE" of="$BS_TARGET" \
+        bs=4096 count="$BS_BLOCKS" 2>/dev/null && BS_READER_RESULT=0 || BS_READER_RESULT=$?
+    wait "$STREAM_WRITER_PID" 2>/dev/null && BS_WRITER_RESULT=0 || BS_WRITER_RESULT=$?
+    if [ "$SIGNAL_REQUESTED" -ne 0 ] && is_uint "$STREAM_WRITER_PID"; then
+        # wait(1) can be interrupted by a trapped signal.  The FIFO reader has
+        # already closed, so tar/gzip exits or receives SIGPIPE; wait again and
+        # reap the exact exec'd producer before clearing its tracked PID.  Do not
+        # probe/TERM a successfully reaped PID, which could already be reused.
+        wait "$STREAM_WRITER_PID" 2>/dev/null || true
+        BS_WRITER_RESULT=1
+    fi
+    STREAM_WRITER_PID=
+    rm -f "$STREAM_PIPE" 2>/dev/null || true
+    STREAM_PIPE=
+    if [ "$BS_READER_RESULT" -eq 0 ] && [ "$BS_WRITER_RESULT" -eq 0 ] \
+        && file_size_at_most "$BS_TARGET" "$BS_EFFECTIVE_LIMIT"; then
+        return 0
+    fi
+    [ "$BS_WAS_CLAMPED" -eq 0 ] || BOUNDED_STREAM_ERROR=insufficient-space
+    [ -n "$BOUNDED_STREAM_ERROR" ] || BOUNDED_STREAM_ERROR=stream-or-size-limit
+    rm -f "$BS_TARGET" 2>/dev/null || true
+    return 1
+}
+
+extract_member() {
+    EM_ARCHIVE=$1; EM_MEMBER=$2; EM_TARGET=$3; EM_REQUIRED=$4; EM_LIMIT=$5
+    mkdir -p "$(dirname "$EM_TARGET")" || return 1
+    EM_TYPE=$WORK_DIR/member-type.$$
+    bounded_stream type-member "$EM_ARCHIVE" "$EM_MEMBER" "$EM_TYPE" 4096 || return 1
+    EM_TYPE_COUNT=$(wc -l < "$EM_TYPE" 2>/dev/null) || return 1
+    [ "$EM_TYPE_COUNT" -eq 1 ] || return 1
+    IFS= read -r EM_TYPE_LINE < "$EM_TYPE" || return 1
+    case "$EM_TYPE_LINE" in
+        *' -> '*) return 1 ;;
+        -*) ;;
+        *) return 1 ;;
+    esac
+    rm -f "$EM_TYPE" 2>/dev/null || true
+    EM_TEMP=$EM_TARGET.tmp.$$
+    bounded_stream extract "$EM_ARCHIVE" "$EM_MEMBER" "$EM_TEMP" "$EM_LIMIT" || {
+        rm -f "$EM_TEMP" 2>/dev/null || true; return 1;
+    }
+    [ "$EM_REQUIRED" -eq 0 ] || [ -s "$EM_TEMP" ] || { rm -f "$EM_TEMP"; return 1; }
+    chmod 600 "$EM_TEMP" 2>/dev/null || true
+    mv "$EM_TEMP" "$EM_TARGET"
+}
+
+validate_watchdog_config() {
+    awk '{
+        sub(/\r$/, "", $0); line=$0
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+        if (line == "" || line ~ /^#/) next
+        equals=index(line, "="); if (!equals) { bad=1; next }
+        key=substr(line,1,equals-1); value=substr(line,equals+1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", key); gsub(/[[:space:]]/, "", value)
+        allowed=(key=="WATCH_INTERVAL" || key=="FAILURE_THRESHOLD" || key=="RESTART_WAIT" ||
+            key=="RESTART_COOLDOWN" || key=="AUTO_UPGRADE" || key=="UPDATE_COOLDOWN" ||
+            key=="MIN_FREE_KIB" || key=="MAX_LOG_BYTES")
+        if (!allowed || value !~ /^(0|[1-9][0-9]*)$/ || length(value) > 18 || seen[key]++) bad=1
+    } END { exit(bad ? 1 : 0) }' "$1" >/dev/null 2>&1
+}
+
+validate_manifest() {
+    awk -F= '
+        {
+            sub(/\r$/, "", $0)
+            equals=index($0,"=")
+            if (!equals) { bad=1; next }
+            key=substr($0,1,equals-1); value=substr($0,equals+1)
+            if (seen[key]++) { bad=1; next }
+            if (key == "schema") {
+                if (value != "1") bad=1
+                have_schema=1
+            } else if (key == "scope") {
+                if (value != "nfqws2-config-only") bad=1
+                have_scope=1
+            } else if (key == "created") {
+                if (value != "unknown-time" && (value !~ /^[0-9]+-[0-9]+$/ || length(value) != 15)) bad=1
+            } else if (key == "nfqws2_version" || key == "watchdog_version") {
+                if (value !~ /^[A-Za-z0-9._+~-]+$/) bad=1
+            } else {
+                bad=1
+            }
+        }
+        END { exit(bad || !have_schema || !have_scope ? 1 : 0) }
+    ' "$1" >/dev/null 2>&1
+}
+
+prepared_total_is_bounded() {
+    PTB_TOTAL=0
+    for PTB_FILE in "$WORK_DIR/prepared/manifest.txt" "$WORK_DIR/prepared/nfqws2/nfqws2.conf" \
+        "$WORK_DIR/prepared/nfqws2/lists"/*.list "$WORK_DIR/prepared/watchdog/nfqws2-watchdog.conf"; do
+        [ -f "$PTB_FILE" ] || continue
+        PTB_SIZE=$(wc -c < "$PTB_FILE" 2>/dev/null) || return 1
+        is_uint "$PTB_SIZE" || return 1
+        PTB_TOTAL=$((PTB_TOTAL + PTB_SIZE))
+        [ "$PTB_TOTAL" -le "$MAX_TOTAL_MEMBER_BYTES" ] || return 1
+    done
+}
+
+prepare_snapshot() {
+    PS_INPUT=$1
+    [ -f "$PS_INPUT" ] && [ ! -L "$PS_INPUT" ] || return 1
+    is_uint "$MAX_ARCHIVE_BYTES" && is_uint "$MAX_TAR_BYTES" \
+        && is_uint "$MAX_TOTAL_MEMBER_BYTES" || return 1
+    file_size_uint "$PS_INPUT" || return 1
+    PS_ARCHIVE_SIZE=$FILE_SIZE_VALUE
+    [ "$PS_ARCHIVE_SIZE" -le "$MAX_ARCHIVE_BYTES" ] || return 1
+    make_work_dir || return 1
+    # Freeze only the measured compressed input.  Decompression and member
+    # extraction are streamed through bounded_stream, which clamps each write
+    # to the current headroom above MIN_FREE_KIB.  Security maxima stay intact,
+    # while small trusted snapshots no longer need maximum-sized scratch space.
+    free_space_for_bytes "$WORK_ROOT" \
+        "$((PS_ARCHIVE_SIZE + SNAPSHOT_STAGE_GUARD_BYTES))" || return 1
+    PS_FROZEN_GZ=$WORK_DIR/input.tar.gz
+    bounded_copy_exact "$PS_INPUT" "$PS_FROZEN_GZ" \
+        "$MAX_ARCHIVE_BYTES" "$PS_ARCHIVE_SIZE" || return 1
+    verify_adjacent_checksum "$PS_INPUT" "$PS_FROZEN_GZ" || return 1
+    PS_TAR=$WORK_DIR/input.tar
+    bounded_stream gunzip "$PS_FROZEN_GZ" '' "$PS_TAR" "$MAX_TAR_BYTES" || return 1
+    chmod 600 "$PS_TAR" 2>/dev/null || true
+    rm -f "$PS_FROZEN_GZ" 2>/dev/null || true
+    PS_LIST=$WORK_DIR/archive.list
+    bounded_stream list "$PS_TAR" '' "$PS_LIST" "$MAX_SMALL_BYTES" || return 1
+    PS_TYPES=$WORK_DIR/archive.types
+    bounded_stream types "$PS_TAR" '' "$PS_TYPES" "$MAX_SMALL_BYTES" || return 1
+    while IFS= read -r PS_TYPE_LINE; do
+        case "$PS_TYPE_LINE" in *' -> '*) return 1 ;; -*) ;; d*) ;; *) return 1 ;; esac
+    done < "$PS_TYPES"
+
+    MANIFEST_COUNT=0; MANIFEST_MEMBER=; CONFIG_COUNT=0; CONFIG_MEMBER=
+    USER_COUNT=0; USER_MEMBER=; AUTO_COUNT=0; AUTO_MEMBER=
+    EXCLUDE_COUNT=0; EXCLUDE_MEMBER=; IPSET_COUNT=0; IPSET_MEMBER=
+    IPSET_EXCLUDE_COUNT=0; IPSET_EXCLUDE_MEMBER=; WATCHDOG_COUNT=0; WATCHDOG_MEMBER=
+    PS_LIST_RESULT=0
+    while IFS= read -r PS_ENTRY; do
+        PS_NORMAL=${PS_ENTRY#./}
+        case "$PS_NORMAL" in
+            ''|nfqws2/|nfqws2/lists/|watchdog/) ;;
+            manifest.txt) MANIFEST_COUNT=$((MANIFEST_COUNT+1)); MANIFEST_MEMBER=$PS_ENTRY ;;
+            nfqws2/nfqws2.conf) CONFIG_COUNT=$((CONFIG_COUNT+1)); CONFIG_MEMBER=$PS_ENTRY ;;
+            nfqws2/lists/user.list) USER_COUNT=$((USER_COUNT+1)); USER_MEMBER=$PS_ENTRY ;;
+            nfqws2/lists/auto.list) AUTO_COUNT=$((AUTO_COUNT+1)); AUTO_MEMBER=$PS_ENTRY ;;
+            nfqws2/lists/exclude.list) EXCLUDE_COUNT=$((EXCLUDE_COUNT+1)); EXCLUDE_MEMBER=$PS_ENTRY ;;
+            nfqws2/lists/ipset.list) IPSET_COUNT=$((IPSET_COUNT+1)); IPSET_MEMBER=$PS_ENTRY ;;
+            nfqws2/lists/ipset_exclude.list) IPSET_EXCLUDE_COUNT=$((IPSET_EXCLUDE_COUNT+1)); IPSET_EXCLUDE_MEMBER=$PS_ENTRY ;;
+            watchdog/nfqws2-watchdog.conf) WATCHDOG_COUNT=$((WATCHDOG_COUNT+1)); WATCHDOG_MEMBER=$PS_ENTRY ;;
+            *) PS_LIST_RESULT=1; break ;;
+        esac
+    done < "$PS_LIST"
+    [ "$PS_LIST_RESULT" -eq 0 ] && [ "$MANIFEST_COUNT" -eq 1 ] \
+        && [ "$CONFIG_COUNT" -eq 1 ] || return 1
+    for PS_COUNT in "$USER_COUNT" "$AUTO_COUNT" "$EXCLUDE_COUNT" \
+        "$IPSET_COUNT" "$IPSET_EXCLUDE_COUNT" "$WATCHDOG_COUNT"; do
+        [ "$PS_COUNT" -le 1 ] || return 1
+    done
+    PS_PREPARED=$WORK_DIR/prepared
+    mkdir -p "$PS_PREPARED/nfqws2/lists" || return 1
+    extract_member "$PS_TAR" "$MANIFEST_MEMBER" "$PS_PREPARED/manifest.txt" 1 "$MAX_SMALL_BYTES" || return 1
+    extract_member "$PS_TAR" "$CONFIG_MEMBER" "$PS_PREPARED/nfqws2/nfqws2.conf" 1 "$MAX_CONFIG_BYTES" || return 1
+    [ -z "$USER_MEMBER" ] || extract_member "$PS_TAR" "$USER_MEMBER" "$PS_PREPARED/nfqws2/lists/user.list" 0 "$MAX_LIST_BYTES" || return 1
+    [ -z "$AUTO_MEMBER" ] || extract_member "$PS_TAR" "$AUTO_MEMBER" "$PS_PREPARED/nfqws2/lists/auto.list" 0 "$MAX_LIST_BYTES" || return 1
+    [ -z "$EXCLUDE_MEMBER" ] || extract_member "$PS_TAR" "$EXCLUDE_MEMBER" "$PS_PREPARED/nfqws2/lists/exclude.list" 0 "$MAX_LIST_BYTES" || return 1
+    [ -z "$IPSET_MEMBER" ] || extract_member "$PS_TAR" "$IPSET_MEMBER" "$PS_PREPARED/nfqws2/lists/ipset.list" 0 "$MAX_LIST_BYTES" || return 1
+    [ -z "$IPSET_EXCLUDE_MEMBER" ] || extract_member "$PS_TAR" "$IPSET_EXCLUDE_MEMBER" "$PS_PREPARED/nfqws2/lists/ipset_exclude.list" 0 "$MAX_LIST_BYTES" || return 1
+    if [ -n "$WATCHDOG_MEMBER" ]; then
+        mkdir -p "$PS_PREPARED/watchdog" || return 1
+        extract_member "$PS_TAR" "$WATCHDOG_MEMBER" "$PS_PREPARED/watchdog/nfqws2-watchdog.conf" 1 "$MAX_SMALL_BYTES" || return 1
+    fi
+    validate_manifest "$PS_PREPARED/manifest.txt" || return 1
+    [ ! -f "$PS_PREPARED/watchdog/nfqws2-watchdog.conf" ] \
+        || validate_watchdog_config "$PS_PREPARED/watchdog/nfqws2-watchdog.conf" || return 1
+    prepared_total_is_bounded || return 1
+    rm -f "$PS_TAR" "$PS_LIST" "$PS_TYPES" "$WORK_DIR"/member-type.* \
+        2>/dev/null || return 1
+    return 0
+}
+
+verify_snapshot() {
+    prepare_snapshot "$1" || {
+        printf '%s\n' 'verify=failed reason=invalid-or-unsafe-archive'; return 1;
+    }
+    printf 'verify=ok schema=1 scope=nfqws2-config-only checksum=%s content-trust=unchecked\n' \
+        "$CHECKSUM_STATUS"
+}
+
+watchdog_daemon_state() {
+    WATCHDOG_DAEMON_STATE=stopped
+    [ -x "$WATCHDOG_SERVICE" ] || return 0
+    WDS_OUTPUT=$WORK_DIR/watchdog-status.$$
+    rm -f "$WDS_OUTPUT" 2>/dev/null || true
+    if run_service_unlocked "$WATCHDOG_SERVICE" daemon-status \
+        > "$WDS_OUTPUT" 2>/dev/null; then
+        WDS_RESULT=0
+    else
+        WDS_RESULT=$?
+    fi
+    rm -f "$WDS_OUTPUT" 2>/dev/null || true
+    case "$WDS_RESULT" in
+        0) WATCHDOG_DAEMON_STATE=running; return 0 ;;
+        1) WATCHDOG_DAEMON_STATE=stopped; return 0 ;;
+        *) WATCHDOG_DAEMON_STATE=unknown; return 1 ;;
+    esac
+}
+
+restore_snapshot() {
+    RS_ARCHIVE=$1; RS_CONFIRM=${2:-}
+    [ "$RS_CONFIRM" = '--yes' ] || { printf '%s\n' 'error=confirmation-required use=--yes'; return 2; }
+    prepare_snapshot "$RS_ARCHIVE" || { printf '%s\n' 'restore=failed reason=invalid-or-unsafe-archive'; return 1; }
+    [ "$SIGNAL_REQUESTED" -eq 0 ] || return 1
+    configured_service_ids "$WORK_DIR/prepared/nfqws2/nfqws2.conf" || {
+        printf '%s\n' 'restore=failed reason=service-user-not-found'; return 1;
+    }
+    watchdog_daemon_state || {
+        printf '%s\n' 'restore=failed reason=watchdog-state-unknown'; return 1;
+    }
+    if [ "$WATCHDOG_DAEMON_STATE" = running ]; then
+        WATCHDOG_WAS_RUNNING=1
+        WATCHDOG_STOPPED_BY_US=1
+        run_service_unlocked "$WATCHDOG_SERVICE" stop >/dev/null 2>&1 || {
+            printf '%s\n' 'restore=failed reason=watchdog-stop'; return 1;
+        }
+        watchdog_daemon_state && [ "$WATCHDOG_DAEMON_STATE" = stopped ] || {
+            printf '%s\n' 'restore=failed reason=watchdog-stop-unconfirmed'; return 1;
+        }
+    fi
+    [ "$SIGNAL_REQUESTED" -eq 0 ] || return 1
+    acquire_watchdog_run_lock || { printf '%s\n' 'restore=failed reason=watchdog-busy'; return 1; }
+    # Capture nfqws only after every watchdog writer is stopped and excluded.
+    discover_live_nfqws || { printf '%s\n' 'restore=failed reason=nfqws-state-unknown'; return 1; }
+    [ "$DISCOVER_NFQWS_COUNT" -le 1 ] || {
+        printf '%s\n' 'restore=failed reason=ambiguous-nfqws-processes'; return 1;
+    }
+    if [ "$DISCOVER_NFQWS_COUNT" -eq 1 ]; then
+        NFQWS_WAS_RUNNING=1
+        NFQWS_ORIGINAL_PID=$DISCOVER_NFQWS_PID
+        NFQWS_ORIGINAL_START=$(proc_start_token "$NFQWS_ORIGINAL_PID") || {
+            printf '%s\n' 'restore=failed reason=nfqws-starttime-unknown'; return 1;
+        }
+    fi
+    NFQWS_STATE_CAPTURED=1
+    TRANSACTION_ACTIVE=1
+    [ "$SIGNAL_REQUESTED" -eq 0 ] || return 1
+    if [ "$NFQWS_WAS_RUNNING" -eq 1 ]; then
+        stop_live_nfqws || { printf '%s\n' 'restore=failed reason=nfqws-stop-timeout'; return 1; }
+    fi
+    [ "$SIGNAL_REQUESTED" -eq 0 ] || return 1
+    capture_rollback_state || { printf '%s\n' 'restore=failed reason=rollback-capture'; return 1; }
+    [ "$SIGNAL_REQUESTED" -eq 0 ] || return 1
+    RS_BACKUP=skipped-no-current-config
+    if [ -f "$NFQWS_DIR/nfqws2.conf" ]; then
+        create_snapshot >/dev/null || { printf '%s\n' 'restore=failed reason=pre-restore-backup'; return 1; }
+        RS_BACKUP=$LAST_SNAPSHOT
+    fi
+    [ "$SIGNAL_REQUESTED" -eq 0 ] || return 1
+    free_space_for_bytes "$WORK_ROOT" \
+        "$((ROLLBACK_TOTAL_BYTES + SNAPSHOT_STAGE_GUARD_BYTES))" || {
+            printf '%s\n' 'restore=failed reason=rollback-headroom'; return 1;
+        }
+    WRITES_STARTED=1
+    normalize_nfqws_dir || return 1
+    normalize_lists_dir || return 1
+    install_prepared_file "$WORK_DIR/prepared/nfqws2/nfqws2.conf" "$NFQWS_DIR/nfqws2.conf" nfqws-conf config || return 1
+    for RS_NAME in user.list auto.list exclude.list ipset.list ipset_exclude.list; do
+        RS_FILE=$WORK_DIR/prepared/nfqws2/lists/$RS_NAME
+        case "$RS_NAME" in user.list) RS_ID=user-list ;; auto.list) RS_ID=auto-list ;;
+            exclude.list) RS_ID=exclude-list ;; ipset.list) RS_ID=ipset-list ;;
+            ipset_exclude.list) RS_ID=ipset-exclude-list ;; esac
+        if [ -f "$RS_FILE" ]; then
+            install_prepared_file "$RS_FILE" "$NFQWS_DIR/lists/$RS_NAME" "$RS_ID" list || return 1
+        else
+            remove_restored_absence "$NFQWS_DIR/lists/$RS_NAME" || return 1
+        fi
+    done
+    if [ -f "$WORK_DIR/prepared/watchdog/nfqws2-watchdog.conf" ]; then
+        install_prepared_file "$WORK_DIR/prepared/watchdog/nfqws2-watchdog.conf" \
+            "$WATCHDOG_CONF" watchdog-conf config || return 1
+    else
+        remove_restored_absence "$WATCHDOG_CONF" || return 1
+    fi
+    [ "$SIGNAL_REQUESTED" -eq 0 ] || return 1
+    restore_previous_service_state || return 1
+    TRANSACTION_ACTIVE=0
+    printf 'restore=ok schema=1 checksum=%s backup=%s\n' "$CHECKSUM_STATUS" "$RS_BACKUP"
+}
+
+usage() {
+    printf '%s\n' 'usage: nfqws2-recovery snapshot [absolute-output.tar.gz]'
+    printf '%s\n' '       nfqws2-recovery verify <snapshot.tar.gz>'
+    printf '%s\n' '       nfqws2-recovery restore <snapshot.tar.gz> --yes'
+}
+
+if ! require_runtime_identity; then exit 1; fi
+if ! acquire_lock; then printf '%s\n' 'recovery=busy'; exit 2; fi
+case ${1:-} in
+    snapshot) create_snapshot "${2:-}" && COMMAND_RESULT=0 || COMMAND_RESULT=$? ;;
+    verify)
+        [ "$#" -eq 2 ] || { usage; exit 2; }
+        verify_snapshot "$2" && COMMAND_RESULT=0 || COMMAND_RESULT=$?
+        ;;
+    restore)
+        [ "$#" -eq 3 ] || { usage; exit 2; }
+        restore_snapshot "$2" "$3" && COMMAND_RESULT=0 || COMMAND_RESULT=$?
+        ;;
+    *) usage; exit 2 ;;
+esac
+if [ "$SIGNAL_REQUESTED" -ne 0 ]; then
+    exit "$REQUESTED_EXIT_CODE"
+fi
+exit "$COMMAND_RESULT"

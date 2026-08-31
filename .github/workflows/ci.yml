@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-shell-tests:
+    name: Linux shell tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check POSIX shell syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n src/opt/sbin/nfqws2-watchdog
+          sh -n src/opt/sbin/nfqws2-recovery
+          sh -n src/opt/sbin/nfqws2-doctor
+          sh -n src/opt/etc/init.d/S52nfqws2-watchdog
+          sh -n package/CONTROL/postinst
+          sh -n package/CONTROL/prerm
+          sh -n kit/install.sh
+          sh -n kit/uninstall.sh
+
+      - name: Run behavioral tests as an unprivileged user
+        shell: bash
+        run: sh tests/run.sh
+
+      - name: Run ownership and rollback tests as root
+        shell: bash
+        run: sudo -n sh tests/run.sh
+
+  package-verification:
+    name: Build and verify package
+    needs: linux-shell-tests
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build IPK and recovery kit
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Verify archives, ownership, version, payload, and hashes
+        shell: pwsh
+        run: ./tests/verify-package.ps1

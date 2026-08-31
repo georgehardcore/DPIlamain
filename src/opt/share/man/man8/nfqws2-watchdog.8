@@ -1,0 +1,266 @@
+.TH NFQWS2-WATCHDOG 8 "2026-08-31" "DPIlamain / nfqws2-watchdog" "Системное администрирование"
+.SH ИМЯ
+DPIlamain (nfqws2-watchdog) \- структурный watchdog и recovery для nfqws2-keenetic
+.SH СИНТАКСИС
+.B nfqws2-watchdog
+.RI { run | once | status | dry-run | baseline | rain | force }
+.PP
+.B nfqws2-doctor
+.RI { full | preflight | deps }
+.PP
+.B nfqws2-recovery snapshot
+.RI [ /абсолютный/путь/snapshot.tar.gz ]
+.PP
+.B nfqws2-recovery verify
+.I snapshot.tar.gz
+.PP
+.B nfqws2-recovery restore
+.I snapshot.tar.gz
+.B --yes
+.SH ОПИСАНИЕ
+.B nfqws2-watchdog
+контролирует уже установленный
+.BR nfqws2-keenetic .
+Он не является VPN, не меняет внешний IP и не подбирает стратегию обхода DPI.
+Watchdog проверяет точное соответствие pidfile живому argv0 nfqws2, число
+процессов и наличие правила NFQUEUE с номером очереди из nfqws2.conf.
+.PP
+При первом сбое выполняется контролируемый restart. После нескольких
+подтверждённых сбоев watchdog может создать backup, обновить индексы пакетов,
+выполнить dry-run и запросить у opkg обновление точной цели nfqws2-keenetic.
+Opkg может также установить необходимые зависимости этой цели.
+Автоматическое обновление отключено по умолчанию (AUTO_UPGRADE=0).
+.SH ТРЕБОВАНИЯ
+Поддерживаемая среда: Keenetic или Netcraze с Entware, смонтированным в /opt,
+совместимым nfqws2-keenetic и firmware Netfilter/NFQUEUE. Нужны Entware-пакеты
+busybox, iptables, ca-certificates, wget-ssl и flock. Архитектура all относится
+к скриптам DPIlamain; бинарник nfqws2 предоставляет upstream для архитектуры
+конкретного роутера.
+.SH КОМАНДЫ WATCHDOG
+.TP
+.B run
+Запустить бесконечный цикл проверок. Обычно этот режим запускает init-скрипт
+S52nfqws2-watchdog.
+.TP
+.B once
+Выполнить один цикл проверки и, если требуется, разрешённое восстановление.
+Возвращает ненулевой код, если здоровое состояние восстановить не удалось.
+.TP
+.B status
+Показать структурное состояние nfqws2 без restart или обновления.
+.TP
+.B dry-run
+То же безопасное чтение состояния, что и status. Команда ничего не меняет.
+.TP
+.B baseline
+Read-only baseline test VK-300: печатает обычное состояние и итог
+baseline=stable либо baseline=deviation.
+.TP
+.B rain
+Команда только печатает цитату и не меняет систему.
+.TP
+.B force
+Команда только для чтения. Не отключает cooldown, не запускает restart и не
+форсирует обновление. Она только печатает текст.
+.SH МОДЕЛЬ ЗДОРОВЬЯ
+Состояние считается здоровым, только когда одновременно выполнены три условия:
+.IP 1. 3
+Pidfile указывает на живой процесс, у которого argv0 точно равен бинарнику nfqws2.
+.IP 2. 3
+Pidof видит ровно тот же единственный процесс nfqws2.
+.IP 3. 3
+iptables содержит переход в NFQUEUE с номером очереди из nfqws2.conf.
+.PP
+Код возврата S51nfqws2 status намеренно не используется как доказательство:
+некоторые версии upstream печатают состояние, но всегда возвращают успех.
+.PP
+Эта проверка подтверждает инфраструктуру, но не гарантирует воспроизведение
+конкретного ролика, работу QUIC на телевизоре или актуальность DPI-стратегии у
+конкретного провайдера.
+.SH ПОЛИТИКА ВОССТАНОВЛЕНИЯ
+По умолчанию restart ограничен интервалом 15 минут, а обновление пакета \-
+интервалом 24 часа. Обновление допускается после трёх последовательных сбоев и
+только при наличии не менее 8 МиБ свободного места в /opt.
+.PP
+Перед реальным обновлением выполняются:
+.IP \(bu 2
+opkg update;
+.IP \(bu 2
+проверка, что nfqws2-keenetic действительно доступен для обновления;
+.IP \(bu 2
+opkg --noaction upgrade nfqws2-keenetic.
+.IP \(bu 2
+локальный snapshot разрешённых конфигурационных файлов после успешного dry-run.
+.PP
+Общий opkg upgrade никогда не выполняется.
+.PP
+AUTO_UPGRADE=1 требует отдельного решения администратора. Opkg update обновляет
+индексы всех настроенных feeds, а зависимости разрешаются глобально. Точное имя
+nfqws2-keenetic ограничивает scope операции, но не provenance пакета.
+Неподписанный HTTP-feed или недоверенный custom feed может предоставить пакет
+либо зависимость с maintainer scripts, выполняемыми от root.
+.SH КОНФИГУРАЦИЯ
+Файл
+.B /opt/etc/nfqws2-watchdog.conf
+содержит следующие параметры:
+.TP
+.B WATCH_INTERVAL
+Интервал между проверками в секундах. По умолчанию 300.
+.TP
+.B FAILURE_THRESHOLD
+Число последовательных сбоев до попытки точечного обновления. По умолчанию 3.
+.TP
+.B RESTART_WAIT
+Ожидание после restart перед повторной проверкой. По умолчанию 5 секунд.
+.TP
+.B RESTART_COOLDOWN
+Минимальный интервал между restart при постоянной аварии. По умолчанию 900 секунд.
+.TP
+.B AUTO_UPGRADE
+Разрешить точечное автоматическое обновление nfqws2-keenetic: 1 или 0.
+По умолчанию 0. Значение 1 допустимо только после проверки каждого opkg feed,
+его транспорта и политики подписи; точное имя цели не подтверждает источник.
+.TP
+.B UPDATE_COOLDOWN
+Минимальный интервал между попытками обновления. По умолчанию 86400 секунд.
+.TP
+.B MIN_FREE_KIB
+Минимум свободного места в /opt перед обновлением. По умолчанию 8192 КиБ.
+.TP
+.B MAX_LOG_BYTES
+Размер активного лога перед ротацией. По умолчанию 131072 байта.
+.SH DOCTOR
+.B nfqws2-doctor
+выполняет диагностику только на чтение и завершает вывод строкой SUMMARY.
+.TP
+.B deps
+Проверить Entware, opkg и обязательные пакеты.
+.TP
+.B preflight
+Дополнительно проверить конфиг, списки, свободное место и системное время.
+.TP
+.B full
+Дополнительно проверить службу nfqws2, процесс, NFQUEUE и daemon watchdog.
+.PP
+Статусы используют текущую карту E000\(enE505. E108 означает отсутствие пакета
+flock, E208 \- отсутствие исполняемого /opt/bin/flock, а E109 \- невозможность
+надёжно запросить базу установленных пакетов opkg. E209 проверяет приватный
+конфиг root:root 0600, E210 \- state, recovery-work и backup-каталоги root:root
+0700. E212 показывает AUTO_UPGRADE: 0 является безопасным default, 1 выдаёт
+предупреждение о root maintainer scripts настроенных feeds.
+.PP
+E213\(enE215 проверяют metadata каталога списков, статических списков и auto.list.
+Обычный owner/mode drift выдаётся как WARN; unsafe directory или неизвестный
+service user под E213 являются FAIL. E304 и E305 отделяют операционные ошибки
+pidof и iptables-save от отрицательного результата, E403 \- неизвестное состояние
+daemon от stopped. Installer использует также E501\(enE505 для dry-run, snapshot,
+установки и final doctor. Для ошибки печатается FIX. Отчёт не является
+анализатором секретов; перед публикацией его необходимо проверить глазами.
+.SH SNAPSHOT И RESTORE
+.B nfqws2-recovery snapshot
+создаёт архив только из nfqws2.conf, пяти официальных list-файлов, конфигурации
+watchdog и manifest. Доменные/IP-списки и полный nfqws2.conf чувствительны;
+пользователь мог сам поместить туда секрет. Публиковать snapshot нельзя.
+Пользовательский путь должен указывать прямо внутрь приватного каталога
+/opt/var/backups/nfqws2-recovery.
+.PP
+.B verify
+и restore работают с замороженной входной копией. Если рядом присутствует файл
+snapshot.tar.gz.sha256, checksum проверяется до gzip/tar-обработки. Текущая
+версия snapshot обязана создать такой sidecar. Старый или внешний архив без
+sidecar допускается к bounded структурной проверке с предупреждением
+checksum=absent. Этот статус означает отсутствие adjacent integrity-проверки и
+не устанавливает authentication автора.
+.PP
+Checksum=verified означает совпадение SHA-256 замороженной входной копии с
+sidecar: это integrity comparison, а не authentication. Он обнаруживает
+повреждение или подмену только при отдельно доверенном ожидаемом значении.
+Sidecar рядом с архивом не является подписью и не подтверждает автора;
+content-trust остаётся unchecked. После checksum-проверки verify ограниченно
+распаковывает gzip, затем проверяет whitelist путей, обычные типы файлов,
+размеры, schema и scope без изменения системы. Он не устанавливает авторство
+или доверие к содержимому.
+Восстанавливать следует только собственный snapshot: upstream использует
+nfqws2.conf как shell-конфигурацию.
+.PP
+.B restore
+требует явный аргумент --yes. Watchdog блокируется maintenance-lock, старый PID
+останавливается с ограниченным ожиданием, а файлы заменяются атомарно. Конфиги
+становятся root:root 0600; статические user.list, exclude.list, ipset.list и
+ipset_exclude.list становятся root:service 0440; изменяемый auto.list становится
+service:service 0600. Service UID/GID берётся из upstream-конфига. Rollback возвращает
+исходные owner/mode. Если rollback неполон, обе службы остаются выключенными,
+а приватный work-каталог сохраняется для ручного восстановления.
+.PP
+Замороженная входная копия, prepared staging и rollback-state создаются не в
+/tmp, а под /opt/var/lib/nfqws2-watchdog/recovery-work с root:root 0700. Обычно
+transaction-каталог удаляется. При фатальном rollback или невозможности вернуть
+состояние служб он сохраняется, recovery печатает точный чувствительный путь.
+.SH INIT-СКРИПТ
+.B /opt/etc/init.d/S52nfqws2-watchdog
+поддерживает команды start, stop, restart, status и daemon-status.
+.SH ФАЙЛЫ
+.TP
+.B /opt/etc/nfqws2-watchdog.conf
+Пользовательская конфигурация; сохраняется пакетным менеджером как conffile.
+.TP
+.B /opt/var/log/nfqws2-watchdog.log
+Активный ограниченный лог. Хранится одна ротированная копия .1.
+.TP
+.B /opt/var/lib/nfqws2-watchdog/
+Счётчики, отметки cooldown и служебное состояние.
+.TP
+.B /opt/var/lib/nfqws2-watchdog/recovery-work/
+Приватные frozen input, prepared staging и rollback-state; root:root 0700.
+.TP
+.B /opt/var/backups/nfqws2-watchdog/
+Приватные backup перед автоматическим обновлением upstream-пакета.
+.TP
+.B /opt/var/backups/nfqws2-recovery/
+Portable recovery-snapshot и backup перед restore.
+.TP
+.B /opt/var/run/nfqws2-watchdog.pid
+PID daemon.
+.SH КОДЫ ЗАВЕРШЕНИЯ
+.TP
+.B 0
+Команда выполнена; проверяемое состояние здорово или snapshot валиден.
+.TP
+.B 1
+Обнаружен сбой, ошибка проверки, небезопасный архив или неудачное восстановление.
+.TP
+.B 2
+Ошибка синтаксиса, отсутствующее подтверждение restore или занятый lock.
+.SH ПРИМЕРЫ
+.nf
+/opt/sbin/nfqws2-doctor full
+/opt/sbin/nfqws2-watchdog once
+/opt/sbin/nfqws2-recovery snapshot
+/opt/sbin/nfqws2-recovery verify /opt/var/backups/nfqws2-recovery/example.tar.gz
+.fi
+.SH ГРАНИЦЫ БЕЗОПАСНОСТИ
+Пакет не перезагружает роутер, не меняет сегменты, политики доступа, Wi-Fi, DNS,
+VPN-профили или конфигурацию KeeneticOS/NetcrazeOS. Он не добавляет сторонний
+репозиторий молча и не удаляет старые backup автоматически.
+.SH СБОРКА РЕЛИЗА
+Build.ps1 задаёт точный состав архивов, нормализует LF и проверяется отдельным
+verifier. Процесс repeatable, но recovery-kit сохраняет timestamps/метаданные
+окружения и не обещан bit-for-bit reproducible. Проверять следует SHA-256 именно
+опубликованных артефактов.
+.SH ПАСХАЛКИ
+Команда
+.B nfqws2-watchdog force
+напоминает: May the NFQUEUE be with you.
+.PP
+Команда
+.B nfqws2-watchdog rain
+печатает: All those moments will be lost in time, like tears in rain. — Rutger Hauer
+.PP
+Название DPIlamain и тест VK-300 вдохновлены научной фантастикой. Проект не
+связан с CD PROJEKT RED, Alcon Entertainment или правообладателями Blade Runner.
+DPIlamain также не аффилирован и не одобрен авторами nfqws2-keenetic, Entware,
+Keenetic или Netcraze.
+.SH СМ. ТАКЖЕ
+.BR opkg (1),
+.BR iptables (8),
+.BR nfqws2-keenetic (8)

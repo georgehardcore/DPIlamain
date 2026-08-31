@@ -1,0 +1,533 @@
+#!/bin/sh
+
+set -u
+umask 077
+
+ENABLED=yes
+PREFIX=${WATCHDOG_PREFIX:-/opt}
+WATCHDOG=$PREFIX/sbin/nfqws2-watchdog
+PID_FILE=$PREFIX/var/run/nfqws2-watchdog.pid
+START_LOCK_FILE=$PREFIX/var/run/nfqws2-watchdog-start.flock
+DAEMON_LOCK_FILE=$PREFIX/var/run/nfqws2-watchdog-daemon.flock
+DAEMON_OWNER_FILE=$PREFIX/var/run/nfqws2-watchdog-daemon.owner
+ACTION_LOCK_FILE=$PREFIX/var/run/nfqws2-watchdog-action.flock
+FLOCK_BIN=${FLOCK_BIN:-$PREFIX/bin/flock}
+PATH="$PREFIX/sbin:$PREFIX/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+
+START_LOCK_HELD=0
+KEEP_START_LOCK=0
+ACTION_LOCK_HELD=0
+DAEMON_STATE=unknown
+DAEMON_PID=
+DAEMON_START=
+
+is_uint() {
+    case ${1:-} in
+        ''|*[!0-9]*) return 1 ;;
+        0) return 0 ;;
+        0*) return 1 ;;
+        *) [ "${#1}" -le 18 ] ;;
+    esac
+}
+
+is_file_id_uint() {
+    case ${1:-} in
+        0) return 0 ;;
+        [1-9][0-9]*) [ "${#1}" -le 20 ] ;;
+        *) return 1 ;;
+    esac
+}
+
+read_file_identity() {
+    RFI_PATH=$1
+    RFI_FOLLOW=$2
+    FILE_IDENTITY=
+    if [ "$RFI_FOLLOW" -eq 1 ]; then
+        RFI_VALUE=$(stat -Lc '%d %i' "$RFI_PATH" 2>/dev/null) || RFI_VALUE=
+    else
+        RFI_VALUE=$(stat -c '%d %i' "$RFI_PATH" 2>/dev/null) || RFI_VALUE=
+    fi
+    set -- $RFI_VALUE
+    if [ "$#" -eq 2 ] && is_file_id_uint "$1" && is_file_id_uint "$2"; then
+        FILE_IDENTITY=gnu:$1:$2
+        return 0
+    fi
+
+    if [ "$RFI_FOLLOW" -eq 1 ]; then
+        RFI_VALUE=$(stat -Lt "$RFI_PATH" 2>/dev/null) || RFI_VALUE=
+    else
+        RFI_VALUE=$(stat -t "$RFI_PATH" 2>/dev/null) || RFI_VALUE=
+    fi
+    RFI_FIELDS=
+    case "$RFI_VALUE" in
+        "$RFI_PATH "*)
+            RFI_TAIL=${RFI_VALUE#"$RFI_PATH "}
+            set -- $RFI_TAIL
+            [ "$#" -eq 14 ] && RFI_FIELDS="$6 $7"
+            ;;
+    esac
+    set -- $RFI_FIELDS
+    [ "$#" -eq 2 ] || return 1
+    case "$1" in ''|*[!0-9A-Fa-f]*) return 1 ;; esac
+    [ "${#1}" -le 16 ] && is_file_id_uint "$2" || return 1
+    RFI_DEVICE=$(printf '%s\n' "$1" | tr 'A-F' 'a-f') || return 1
+    FILE_IDENTITY=terse:$RFI_DEVICE:$2
+}
+
+proc_start_token() {
+    PST_PID=${1:-}
+    is_uint "$PST_PID" || return 1
+    [ -r "/proc/$PST_PID/stat" ] || return 1
+    IFS= read -r PST_LINE < "/proc/$PST_PID/stat" || return 1
+    PST_TAIL=${PST_LINE##*) }
+    [ "$PST_TAIL" != "$PST_LINE" ] || return 1
+    set -- $PST_TAIL
+    [ "$#" -ge 20 ] || return 1
+    is_uint "${20}" || return 1
+    printf '%s\n' "${20}"
+}
+
+pid_has_watchdog_identity() {
+    PHW_PID=${1:-}
+    is_uint "$PHW_PID" || return 1
+    kill -0 "$PHW_PID" 2>/dev/null || return 1
+    [ -r "/proc/$PHW_PID/cmdline" ] || return 1
+    tr '\000' '\n' < "/proc/$PHW_PID/cmdline" 2>/dev/null \
+        | awk -v script="$WATCHDOG" -v prefix_shell="$PREFIX/bin/sh" '
+            NR == 1 { interpreter=$0 }
+            NR == 2 { candidate=$0 }
+            NR == 3 { action=$0 }
+            END {
+                shell_ok=(interpreter == "/bin/sh" || interpreter == prefix_shell)
+                exit(NR == 3 && shell_ok && candidate == script && action == "run" ? 0 : 1)
+            }
+        '
+}
+
+read_owner() {
+    OWNER_PID= OWNER_START= OWNER_EXTRA=
+    [ -f "$DAEMON_OWNER_FILE" ] && [ ! -L "$DAEMON_OWNER_FILE" ] \
+        && [ -r "$DAEMON_OWNER_FILE" ] || return 1
+    IFS=' ' read -r OWNER_PID OWNER_START OWNER_EXTRA < "$DAEMON_OWNER_FILE" || true
+    [ -z "$OWNER_EXTRA" ] && is_uint "$OWNER_PID" && is_uint "$OWNER_START"
+}
+
+owner_holds_daemon_lock() {
+    read_owner || return 1
+    pid_has_watchdog_identity "$OWNER_PID" || return 1
+    OHD_START=$(proc_start_token "$OWNER_PID") || return 1
+    [ "$OHD_START" = "$OWNER_START" ] || return 1
+    [ -f "$DAEMON_LOCK_FILE" ] && [ ! -L "$DAEMON_LOCK_FILE" ] || return 1
+    [ -e "/proc/$OWNER_PID/fd/8" ] || return 1
+    read_file_identity "$DAEMON_LOCK_FILE" 0 || return 1
+    OHD_LOCK_ID=$FILE_IDENTITY
+    read_file_identity "/proc/$OWNER_PID/fd/8" 1 || return 1
+    OHD_FD_ID=$FILE_IDENTITY
+    [ "$OHD_LOCK_ID" = "$OHD_FD_ID" ] || return 1
+    DAEMON_PID=$OWNER_PID
+    DAEMON_START=$OWNER_START
+    return 0
+}
+
+read_pid_file() {
+    PID_VALUE=
+    [ -f "$PID_FILE" ] && [ ! -L "$PID_FILE" ] && [ -r "$PID_FILE" ] || return 1
+    PID_VALUE=$(awk 'NR == 1 && $0 ~ /^(0|[1-9][0-9]*)$/ && length($0) <= 18 {
+            value=$0; ok=1; next
+        }
+        { extra=1 }
+        END { if (ok && !extra && NR == 1) print value; else exit 1 }' \
+        "$PID_FILE" 2>/dev/null) || return 1
+    is_uint "$PID_VALUE"
+}
+
+probe_lock_state() {
+    PROBE_LOCK_STATE=free
+    if [ ! -e "$DAEMON_LOCK_FILE" ] && [ ! -L "$DAEMON_LOCK_FILE" ]; then
+        return 0
+    fi
+    [ -f "$DAEMON_LOCK_FILE" ] && [ ! -L "$DAEMON_LOCK_FILE" ] \
+        && [ -r "$DAEMON_LOCK_FILE" ] || {
+            PROBE_LOCK_STATE=unknown
+            return 1
+        }
+    exec 5<"$DAEMON_LOCK_FILE" || { PROBE_LOCK_STATE=unknown; return 1; }
+    if "$FLOCK_BIN" -n 5 >/dev/null 2>&1; then
+        "$FLOCK_BIN" -u 5 >/dev/null 2>&1 || true
+        PROBE_LOCK_STATE=free
+    else
+        PROBE_RESULT=$?
+        if [ "$PROBE_RESULT" -eq 1 ]; then
+            PROBE_LOCK_STATE=busy
+        else
+            PROBE_LOCK_STATE=unknown
+        fi
+    fi
+    exec 5>&-
+    [ "$PROBE_LOCK_STATE" != unknown ]
+}
+
+probe_daemon() {
+    DAEMON_STATE=unknown
+    DAEMON_PID=
+    DAEMON_START=
+    [ -x "$FLOCK_BIN" ] || return 2
+    if owner_holds_daemon_lock; then
+        probe_lock_state || return 2
+        [ "$PROBE_LOCK_STATE" = busy ] || return 2
+        DAEMON_STATE=running
+        return 0
+    fi
+    probe_lock_state || return 2
+    if [ "$PROBE_LOCK_STATE" = busy ]; then
+        DAEMON_STATE=unknown
+        return 2
+    fi
+    if [ -e "$PID_FILE" ] || [ -L "$PID_FILE" ]; then
+        [ -f "$PID_FILE" ] && [ ! -L "$PID_FILE" ] || return 2
+        if read_pid_file && pid_has_watchdog_identity "$PID_VALUE"; then
+            DAEMON_STATE=unknown
+            return 2
+        fi
+    fi
+    if [ -e "$DAEMON_OWNER_FILE" ] || [ -L "$DAEMON_OWNER_FILE" ]; then
+        [ -f "$DAEMON_OWNER_FILE" ] && [ ! -L "$DAEMON_OWNER_FILE" ] || return 2
+        if read_owner && pid_has_watchdog_identity "$OWNER_PID"; then
+            DAEMON_STATE=unknown
+            return 2
+        fi
+    fi
+    DAEMON_STATE=stopped
+    return 1
+}
+
+ensure_run_dir() {
+    RUN_DIR=$(dirname "$PID_FILE")
+    [ ! -L "$RUN_DIR" ] || return 1
+    mkdir -p "$RUN_DIR" || return 1
+    [ -d "$RUN_DIR" ] && [ ! -L "$RUN_DIR" ]
+}
+
+acquire_start_lock() {
+    [ "$START_LOCK_HELD" -eq 0 ] || return 0
+    [ -x "$FLOCK_BIN" ] || return 1
+    ensure_run_dir || return 1
+    [ ! -L "$START_LOCK_FILE" ] || return 1
+    exec 6>>"$START_LOCK_FILE" || return 1
+    "$FLOCK_BIN" -n 6 >/dev/null 2>&1 || { exec 6>&-; return 1; }
+    chmod 600 "$START_LOCK_FILE" 2>/dev/null || {
+        "$FLOCK_BIN" -u 6 >/dev/null 2>&1 || true
+        exec 6>&-
+        return 1
+    }
+    START_LOCK_HELD=1
+}
+
+release_start_lock() {
+    [ "$START_LOCK_HELD" -eq 1 ] || return 0
+    [ "$KEEP_START_LOCK" -eq 0 ] || return 0
+    "$FLOCK_BIN" -u 6 >/dev/null 2>&1 && RELEASE_RESULT=0 || RELEASE_RESULT=$?
+    exec 6>&-
+    START_LOCK_HELD=0
+    return "$RELEASE_RESULT"
+}
+
+force_release_start_lock() {
+    KEEP_START_LOCK=0
+    release_start_lock
+}
+
+acquire_action_lock_wait() {
+    [ "$ACTION_LOCK_HELD" -eq 0 ] || return 0
+    ensure_run_dir || return 1
+    [ ! -L "$ACTION_LOCK_FILE" ] || return 1
+    exec 9>>"$ACTION_LOCK_FILE" || return 1
+    ACTION_WAIT=0
+    while :; do
+        "$FLOCK_BIN" -n 9 >/dev/null 2>&1
+        ACTION_RESULT=$?
+        [ "$ACTION_RESULT" -ne 0 ] || break
+        if [ "$ACTION_RESULT" -ne 1 ] || [ "$ACTION_WAIT" -ge 60 ]; then
+            exec 9>&-
+            return 1
+        fi
+        sleep 1
+        ACTION_WAIT=$((ACTION_WAIT + 1))
+    done
+    chmod 600 "$ACTION_LOCK_FILE" 2>/dev/null || {
+        "$FLOCK_BIN" -u 9 >/dev/null 2>&1 || true
+        exec 9>&-
+        return 1
+    }
+    ACTION_LOCK_HELD=1
+}
+
+release_action_lock() {
+    [ "$ACTION_LOCK_HELD" -eq 1 ] || return 0
+    "$FLOCK_BIN" -u 9 >/dev/null 2>&1 && ACTION_RELEASE_RESULT=0 \
+        || ACTION_RELEASE_RESULT=$?
+    exec 9>&-
+    ACTION_LOCK_HELD=0
+    return "$ACTION_RELEASE_RESULT"
+}
+
+write_pid_file() {
+    WPF_PID=$1
+    is_uint "$WPF_PID" && pid_has_watchdog_identity "$WPF_PID" || return 1
+    ensure_run_dir || return 1
+    if [ -e "$PID_FILE" ] || [ -L "$PID_FILE" ]; then
+        [ -f "$PID_FILE" ] && [ ! -L "$PID_FILE" ] || return 1
+    fi
+    WPF_TEMP=$(mktemp "$PID_FILE.tmp.XXXXXX" 2>/dev/null) || return 1
+    printf '%s\n' "$WPF_PID" > "$WPF_TEMP" || {
+        rm -f "$WPF_TEMP" 2>/dev/null || true
+        return 1
+    }
+    chmod 600 "$WPF_TEMP" 2>/dev/null || {
+        rm -f "$WPF_TEMP" 2>/dev/null || true
+        return 1
+    }
+    if [ "$(id -u 2>/dev/null || printf 1)" = 0 ]; then
+        chown 0:0 "$WPF_TEMP" 2>/dev/null || {
+            rm -f "$WPF_TEMP" 2>/dev/null || true
+            return 1
+        }
+    fi
+    mv -f "$WPF_TEMP" "$PID_FILE" || {
+        rm -f "$WPF_TEMP" 2>/dev/null || true
+        return 1
+    }
+}
+
+publish_daemon_pid() {
+    PDP_EXPECTED=$1
+    write_pid_file "$PDP_EXPECTED" || return 1
+    if probe_daemon && [ "$DAEMON_PID" = "$PDP_EXPECTED" ]; then
+        return 0
+    fi
+    remove_pid_file_if "$PDP_EXPECTED" 2>/dev/null || true
+    return 1
+}
+
+remove_pid_file_if() {
+    RPF_EXPECTED=$1
+    if [ ! -e "$PID_FILE" ] && [ ! -L "$PID_FILE" ]; then
+        return 0
+    fi
+    read_pid_file || return 1
+    [ "$PID_VALUE" = "$RPF_EXPECTED" ] || return 1
+    rm -f "$PID_FILE"
+}
+
+clear_stale_pid_file() {
+    if [ ! -e "$PID_FILE" ] && [ ! -L "$PID_FILE" ]; then
+        return 0
+    fi
+    [ -f "$PID_FILE" ] && [ ! -L "$PID_FILE" ] || return 1
+    if read_pid_file && pid_has_watchdog_identity "$PID_VALUE"; then
+        return 1
+    fi
+    rm -f "$PID_FILE"
+}
+
+wait_for_daemon() {
+    WFD_COUNT=0
+    while [ "$WFD_COUNT" -lt 15 ]; do
+        if probe_daemon; then
+            return 0
+        fi
+        if [ "$DAEMON_STATE" = unknown ]; then
+            if pid_has_watchdog_identity "$STARTED_PID"; then
+                WFD_TOKEN=$(proc_start_token "$STARTED_PID" 2>/dev/null || true)
+                if ! is_uint "$STARTED_TOKEN"; then
+                    STARTED_TOKEN=$WFD_TOKEN
+                fi
+                [ "$WFD_TOKEN" = "$STARTED_TOKEN" ] || return 1
+            else
+                return 1
+            fi
+        fi
+        sleep 1
+        WFD_COUNT=$((WFD_COUNT + 1))
+    done
+    return 1
+}
+
+start_watchdog() {
+    acquire_start_lock || { printf '%s\n' 'nfqws2-watchdog start is busy'; return 1; }
+    if probe_daemon; then
+        START_EXISTING_PID=$DAEMON_PID
+        if ! publish_daemon_pid "$START_EXISTING_PID"; then
+            printf '%s\n' 'nfqws2-watchdog running but pidfile repair failed'
+            release_start_lock || true
+            return 1
+        fi
+        printf '%s\n' 'nfqws2-watchdog already running'
+        release_start_lock
+        return $?
+    fi
+    if [ "$DAEMON_STATE" = unknown ]; then
+        printf '%s\n' 'nfqws2-watchdog state is unknown'
+        release_start_lock || true
+        return 1
+    fi
+    clear_stale_pid_file || {
+        printf '%s\n' 'nfqws2-watchdog stale pidfile is unsafe'
+        release_start_lock || true
+        return 1
+    }
+    [ -x "$WATCHDOG" ] || { release_start_lock || true; return 1; }
+    (
+        cd / || exit 1
+        exec 6>&- 9>&-
+        # Minimal Entware BusyBox builds do not necessarily provide nohup.
+        # Ignore SIGHUP before exec so an interactive SSH/WebCLI parent can go
+        # away without leaving a startup race before the watchdog installs its
+        # own run-loop traps.
+        trap '' 1
+        exec "$WATCHDOG" run </dev/null >/dev/null 2>&1
+    ) &
+    STARTED_PID=$!
+    STARTED_TOKEN=$(proc_start_token "$STARTED_PID" 2>/dev/null || true)
+    if wait_for_daemon; then
+        START_PUBLISHED_PID=$DAEMON_PID
+    else
+        START_PUBLISHED_PID=
+    fi
+    if is_uint "$START_PUBLISHED_PID" && publish_daemon_pid "$START_PUBLISHED_PID"; then
+        printf '%s\n' 'nfqws2-watchdog started'
+        release_start_lock
+        return $?
+    fi
+    if is_uint "$STARTED_TOKEN" && pid_has_watchdog_identity "$STARTED_PID" \
+        && [ "$(proc_start_token "$STARTED_PID" 2>/dev/null || true)" = "$STARTED_TOKEN" ]; then
+        kill -15 "$STARTED_PID" 2>/dev/null || true
+        wait "$STARTED_PID" 2>/dev/null || true
+    fi
+    clear_stale_pid_file 2>/dev/null || true
+    printf '%s\n' 'nfqws2-watchdog failed to start'
+    release_start_lock || true
+    return 1
+}
+
+stop_watchdog() {
+    acquire_start_lock || { printf '%s\n' 'nfqws2-watchdog stop is busy'; return 1; }
+    if probe_daemon; then
+        STOP_PID=$DAEMON_PID
+        STOP_START=$DAEMON_START
+    else
+        if [ "$DAEMON_STATE" = unknown ]; then
+            printf '%s\n' 'nfqws2-watchdog state is unknown'
+            release_start_lock || true
+            return 1
+        fi
+        clear_stale_pid_file || {
+            printf '%s\n' 'nfqws2-watchdog stale pidfile is unsafe'
+            release_start_lock || true
+            return 1
+        }
+        printf '%s\n' 'nfqws2-watchdog not running'
+        release_start_lock
+        return $?
+    fi
+    pid_has_watchdog_identity "$STOP_PID" \
+        && [ "$(proc_start_token "$STOP_PID" 2>/dev/null || true)" = "$STOP_START" ] || {
+            release_start_lock || true
+            return 1
+        }
+    if ! acquire_action_lock_wait; then
+        printf '%s\n' 'nfqws2-watchdog action is busy'
+        release_start_lock || true
+        return 1
+    fi
+    if ! probe_daemon || [ "$DAEMON_PID" != "$STOP_PID" ] \
+        || [ "$DAEMON_START" != "$STOP_START" ]; then
+        release_action_lock || true
+        printf '%s\n' 'nfqws2-watchdog changed while waiting for action lock'
+        release_start_lock || true
+        return 1
+    fi
+    kill -15 "$STOP_PID" 2>/dev/null || {
+        release_action_lock || true
+        release_start_lock || true
+        return 1
+    }
+    STOP_WAIT=0
+    while kill -0 "$STOP_PID" 2>/dev/null \
+        && [ "$(proc_start_token "$STOP_PID" 2>/dev/null || true)" = "$STOP_START" ]; do
+        [ "$STOP_WAIT" -lt 30 ] || {
+            printf '%s\n' 'nfqws2-watchdog did not stop'
+            release_action_lock || true
+            release_start_lock || true
+            return 1
+        }
+        sleep 1
+        STOP_WAIT=$((STOP_WAIT + 1))
+    done
+    remove_pid_file_if "$STOP_PID" 2>/dev/null || clear_stale_pid_file 2>/dev/null || true
+    release_action_lock || { release_start_lock || true; return 1; }
+    if probe_daemon; then
+        printf '%s\n' 'nfqws2-watchdog replacement daemon detected'
+        release_start_lock || true
+        return 1
+    fi
+    [ "$DAEMON_STATE" = stopped ] || { release_start_lock || true; return 1; }
+    printf '%s\n' 'nfqws2-watchdog stopped'
+    release_start_lock
+    return $?
+}
+
+pidfile_health() {
+    PIDFILE_HEALTH=missing
+    if [ -e "$PID_FILE" ] || [ -L "$PID_FILE" ]; then
+        PIDFILE_HEALTH=stale
+        if read_pid_file && [ "$PID_VALUE" = "$DAEMON_PID" ]; then
+            PIDFILE_HEALTH=ok
+        fi
+    fi
+}
+
+status_watchdog() {
+    if probe_daemon; then
+        pidfile_health
+        printf 'daemon=running pid=%s pidfile=%s\n' "$DAEMON_PID" "$PIDFILE_HEALTH"
+        "$WATCHDOG" status
+        return $?
+    fi
+    printf 'daemon=%s\n' "$DAEMON_STATE"
+    [ "$DAEMON_STATE" = stopped ] && return 1
+    return 2
+}
+
+status_daemon_only() {
+    if probe_daemon; then
+        pidfile_health
+        printf 'daemon=running pid=%s pidfile=%s\n' "$DAEMON_PID" "$PIDFILE_HEALTH"
+        return 0
+    fi
+    printf 'daemon=%s\n' "$DAEMON_STATE"
+    [ "$DAEMON_STATE" = stopped ] && return 1
+    return 2
+}
+
+restart_watchdog() {
+    acquire_start_lock || { printf '%s\n' 'nfqws2-watchdog restart is busy'; return 1; }
+    KEEP_START_LOCK=1
+    if stop_watchdog; then
+        start_watchdog && RESTART_RESULT=0 || RESTART_RESULT=$?
+    else
+        RESTART_RESULT=$?
+    fi
+    force_release_start_lock || return 1
+    return "$RESTART_RESULT"
+}
+
+case ${1:-} in
+    start) start_watchdog ;;
+    stop) stop_watchdog ;;
+    restart) restart_watchdog ;;
+    status) status_watchdog ;;
+    daemon-status) status_daemon_only ;;
+    *) printf '%s\n' 'usage: S52nfqws2-watchdog {start|stop|restart|status|daemon-status}'; exit 2 ;;
+esac

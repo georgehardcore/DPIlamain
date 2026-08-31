@@ -1,0 +1,6 @@
+#!/bin/sh
+
+if [ -x /opt/etc/init.d/S52nfqws2-watchdog ]; then
+    /opt/etc/init.d/S52nfqws2-watchdog stop >/dev/null 2>&1 || exit 1
+fi
+exit 0
