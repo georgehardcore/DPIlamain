@@ -125,10 +125,10 @@ printf 'Upload all three release files to: %s\n' "$STAGE"
 
 Если напечатано `STOP`, не загружайте и не распаковывайте kit: освободите RAM или
 используйте отдельный временный накопитель минимум на 16 МиБ, не расходуя
-защищаемый остаток `/opt`. После `OK` скопируйте все три файла в каталог из строки `Upload all three release files to`. Например, если на роутере настроен SCP, откройте на компьютере терминал в папке с этими тремя файлами. В команде ниже замените адрес, порт и путь на свои.
+защищаемый остаток `/opt`. После `OK` скопируйте все три файла в каталог из строки `Upload all three release files to`. Например, если на роутере настроен SCP, откройте на компьютере терминал в папке с этими тремя файлами. В примере для OpenSSH замените имена двух файлов, адрес, порт и путь на свои.
 
 ```sh
-scp -O -P 22 ./* root@192.168.1.1:/tmp/nfqws2-release.XXXXXX/
+scp -O -P 22 package.ipk nfqws2-recovery-kit-VERSION.tar.gz SHA256SUMS.txt root@192.168.1.1:/tmp/nfqws2-release.XXXXXX/
 ```
 
 Дождитесь окончания копирования. Не перезагружайте роутер: `/tmp` очищается при reboot.
@@ -137,14 +137,14 @@ scp -O -P 22 ./* root@192.168.1.1:/tmp/nfqws2-release.XXXXXX/
 проверенный multiplexer BusyBox:
 
 ```sh
-cd "${STAGE:-/dev/null}" &&
+test -n "$STAGE" && cd "$STAGE" &&
 /opt/bin/busybox sha256sum -c SHA256SUMS.txt
 ```
 
 **Дождитесь двух строк с `OK`.** Только после этого выполните в том же терминале:
 
 ```sh
-cd "${STAGE:-/dev/null}" &&
+test -n "$STAGE" && cd "$STAGE" &&
 /opt/bin/busybox sha256sum -c SHA256SUMS.txt &&
 /opt/bin/busybox tar -xzf nfqws2-recovery-kit-*.tar.gz &&
 cd nfqws2-recovery-kit-*/ &&
